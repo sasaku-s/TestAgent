@@ -1,4 +1,4 @@
-"""长期记忆工具：对接 memory_store（多租户隔离、语义冲突消解与 HITL 清空审批）。"""
+"""长期记忆工具：对接 MemoryStore（多租户隔离、语义冲突消解与 HITL 清空审批）。"""
 
 from typing import Annotated
 
@@ -6,7 +6,7 @@ from langchain_core.tools import tool
 from langgraph.prebuilt import InjectedState
 from langgraph.types import interrupt
 
-from core.memory_store import forget_all, recall, remember_smart
+from core.storage import get_memory_store
 
 
 @tool
@@ -18,7 +18,7 @@ def recall_user_facts(
     按语义检索当前用户的长期记忆（个人背景、偏好、过往约定等）。
     注意：user_id 由系统自动注入，严格隔离不同用户。
     """
-    items = recall(user_id=user_id, query=query)
+    items = get_memory_store().recall(user_id=user_id, query=query)
     if not items:
         return "没有找到与该问题相关的长期记忆。"
     lines = [
@@ -33,9 +33,8 @@ def clear_my_memories(
     user_id: Annotated[str, InjectedState("user_id")],
 ) -> str:
     """
-    清空当前登录用户的全部长期记忆（高危操作，执行前会强制暂停等待人工确认,无需口头二次确认，直接调用本工具由系统 interrupt() 弹窗审批）。
+    清空当前登录用户的全部长期记忆（高危操作，执行前会强制暂停等待人工确认，无需口头二次确认，直接调用本工具由系统 interrupt() 弹窗审批）。
     """
-    # 触发 LangGraph 断点：整张图在这里就地暂停存档，等外部传入 Command(resume=True/False) 再继续
     approved = interrupt({
         "action": "clear_my_memories",
         "user_id": user_id,
@@ -44,7 +43,7 @@ def clear_my_memories(
     if not approved:
         return "用户已取消清空操作，长期记忆保持不变。"
 
-    deleted_count = forget_all(user_id=user_id)
+    deleted_count = get_memory_store().forget_all(user_id=user_id)
     return f"已清空用户 {user_id} 的全部长期记忆（共删除 {deleted_count} 条）。"
 
 
@@ -61,6 +60,6 @@ def build_memory_tools(base_llm) -> list:
         为当前用户记住一条长期事实或偏好（若与已有记忆重复或冲突会自动去重/更新）。
         注意：user_id 由系统自动注入，模型无需也不应填写。
         """
-        return remember_smart(user_id=user_id, content=content, kind=kind, llm=base_llm)
+        return get_memory_store().remember_smart(user_id=user_id, content=content, kind=kind, llm=base_llm)
 
     return [remember_user_fact, recall_user_facts, clear_my_memories]

@@ -1,0 +1,25 @@
+# 知识库档案配置模板（复制为 workspace.yaml 后按需修改）
+# 也可通过环境变量 WORKSPACE_CONFIG 或启动参数 `python main.py --config xxx.yaml` 指定不同档案
+
+name: "通用知识库助手"
+description: "支持多格式文档（Markdown / TXT / PDF / Word / Excel / CSV）检索与问答的通用知识库。"
+
+# 文档根目录（支持配置多个本地/共享目录，相对路径基于本配置文件所在目录解析）
+docs_dirs:
+  - "./docs"
+
+# 可选：仅扫描 docs_dirs 下的指定子目录；留空则自动递归扫描全部文件
+include_dirs: []
+
+# 按路径或文件名通配符忽略不需要入库的文件
+exclude_patterns:
+  - "~$*"
+  - ".git/*"
+
+# 存储底座与路径隔离配置（同一台电脑切不同库时，向量库、长期记忆、会话历史与上传目录完全隔离）
+storage:
+  backend: "chroma"
+  storage_dir: "./data/default"
+
+# 系统提示词模板路径（支持 {workspace_name} 与 {workspace_description} 占位符）
+prompt_file: "./prompts/system_default.txt"

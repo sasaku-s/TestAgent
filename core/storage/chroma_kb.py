@@ -1,0 +1,435 @@
+"""
+【Chroma 文档知识库后端：core/storage/chroma_kb.py】
+完整三阶段检索流水线：
+1. 离线增量同步：多目录扫描 -> MD5 指纹比对跳过未改文件 -> 按章节与滑动窗口切块 -> Chroma 入库
+2. 双路召回：BM25 关键词检索（Top-20） + Chroma 向量检索（Top-20），两路共用同一套 chunk_id
+3. 融合与精排：RRF 倒数排名融合（取 Top-12） -> Rerank 精排 -> 来源多样性 + 邻域扩展（输出 Top-4）
+"""
+
+import fnmatch
+import hashlib
+import logging
+import re
+from pathlib import Path
+
+import chromadb
+import jieba
+from rank_bm25 import BM25Okapi
+
+from config import (
+    CHROMA_DIR,
+    CHUNK_OVERLAP,
+    CHUNK_SIZE,
+    DOCS_DIRS,
+    EMBED_MODEL,
+    ENABLE_RERANK,
+    EXCLUDE_PATTERNS,
+    HYBRID_RECALL_K,
+    INCLUDE_DIRS,
+    KB_MAX_DISTANCE,
+    KB_TOP_K,
+    MIN_CHUNK_CHARS,
+    RERANK_CANDIDATES,
+    RRF_K,
+    SUPPORTED_EXTS,
+    UPLOAD_DIR,
+)
+from core.embedder import embed_docs, embed_query
+from core.loaders import load_document
+from core.reranker import rerank_hits
+
+logger = logging.getLogger("rag_agent")
+jieba.setLogLevel(logging.WARNING)
+
+COLLECTION_NAME = "knowledge_chunks"
+
+
+def _slide_split(text: str, size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> list[str]:
+    if len(text) <= size:
+        return [text]
+    pieces = []
+    step = max(1, size - overlap)
+    for start in range(0, len(text), step):
+        piece = text[start : start + size].strip()
+        if len(piece) >= MIN_CHUNK_CHARS:
+            pieces.append(piece)
+        if start + size >= len(text):
+            break
+    return pieces
+
+
+def split_sections_to_chunks(title: str, sections: list[dict]) -> list[dict]:
+    """把 loaders 解析出的标准章节列表做滑动窗口切块，每块拼上《标题》· 章节上下文。"""
+    chunks = []
+    for sec in sections:
+        sec_title = sec["section"]
+        sec_body = sec["text"].strip()
+        if len(sec_body) < MIN_CHUNK_CHARS:
+            continue
+        for sub_text in _slide_split(sec_body):
+            chunks.append({
+                "section": sec_title,
+                "text": f"《{title}》· {sec_title}\n{sub_text}",
+            })
+    return chunks
+
+
+def _tokenize(text: str) -> list[str]:
+    """BM25 中英文分词器：中文 jieba 搜索引擎切词，英文统一小写并过滤纯标点。"""
+    tokens = []
+    for tok in jieba.lcut_for_search(text.lower()):
+        tok = tok.strip()
+        if tok and re.search(r"[\w\u4e00-\u9fff]", tok):
+            tokens.append(tok)
+    return tokens
+
+
+def _matches_exclude(rel_path: str, file_path: Path, patterns: list[str]) -> bool:
+    for pat in patterns:
+        if (
+            fnmatch.fnmatch(rel_path, pat)
+            or fnmatch.fnmatch(file_path.name, pat)
+            or fnmatch.fnmatch(file_path.stem, pat)
+        ):
+            return True
+    return False
+
+
+class ChromaDocumentStore:
+    """基于 Chroma + 内存 BM25 的默认单机文档知识库实现。"""
+
+    def __init__(self, chroma_dir: Path | None = None) -> None:
+        self.chroma_dir = chroma_dir or CHROMA_DIR
+        self._client: chromadb.PersistentClient | None = None
+        self._bm25_cache: dict | None = None
+
+    def _get_client(self) -> chromadb.PersistentClient:
+        if self._client is None:
+            self.chroma_dir.mkdir(parents=True, exist_ok=True)
+            self._client = chromadb.PersistentClient(path=str(self.chroma_dir))
+        return self._client
+
+    def _get_collection(self):
+        client = self._get_client()
+        col = client.get_or_create_collection(
+            name=COLLECTION_NAME,
+            metadata={"hnsw:space": "cosine", "embed_model": EMBED_MODEL},
+        )
+        saved_model = col.metadata.get("embed_model")
+        if saved_model and saved_model != EMBED_MODEL:
+            raise RuntimeError(
+                f"向量库使用的模型 ({saved_model}) 与当前配置 ({EMBED_MODEL}) 不一致，请清理 {self.chroma_dir} 后重建。"
+            )
+        return col
+
+    def count(self) -> int:
+        return self._get_collection().count()
+
+    def sync(self) -> dict:
+        """扫描配置的所有文档目录与上传目录并增量同步（按 MD5 指纹跳过未改动文件）。"""
+        col = self._get_collection()
+
+        existing = col.get(include=["metadatas"])
+        old_by_source: dict[str, dict] = {}
+        for cid, meta in zip(existing["ids"], existing["metadatas"]):
+            src = meta.get("source", "")
+            entry = old_by_source.setdefault(src, {"hash": meta.get("file_hash"), "ids": []})
+            entry["ids"].append(cid)
+
+        current_sources: set[str] = set()
+        updated_files = 0
+        skipped_files = 0
+        failed_files = 0
+
+        scan_groups: list[tuple[Path, list[Path], str, bool]] = []
+        multi_roots = len(DOCS_DIRS) > 1
+        for root_dir in DOCS_DIRS:
+            if not root_dir.exists():
+                continue
+            prefix = f"{root_dir.name}/" if multi_roots else ""
+            if INCLUDE_DIRS:
+                candidate_dirs = [root_dir / name for name in INCLUDE_DIRS if (root_dir / name).exists()]
+                scan_dirs = candidate_dirs if candidate_dirs else [root_dir]
+            else:
+                scan_dirs = [root_dir]
+            scan_groups.append((root_dir, scan_dirs, prefix, True))
+
+        if UPLOAD_DIR.exists():
+            scan_groups.append((UPLOAD_DIR, [UPLOAD_DIR], "uploads/", False))
+
+        for root_dir, folders, prefix, apply_exclude in scan_groups:
+            for folder in folders:
+                for doc_file in sorted(folder.rglob("*")):
+                    if not doc_file.is_file() or doc_file.name.startswith("~$"):
+                        continue
+                    suffix = doc_file.suffix.lower()
+                    if suffix not in SUPPORTED_EXTS:
+                        continue
+
+                    rel_inside = doc_file.relative_to(root_dir).as_posix()
+                    rel_path = f"{prefix}{rel_inside}"
+                    if apply_exclude and _matches_exclude(rel_inside, doc_file, EXCLUDE_PATTERNS):
+                        continue
+
+                    current_sources.add(rel_path)
+
+                    file_hash = hashlib.md5(doc_file.read_bytes()).hexdigest()
+                    if rel_path in old_by_source and old_by_source[rel_path]["hash"] == file_hash:
+                        skipped_files += 1
+                        continue
+
+                    try:
+                        sections = load_document(doc_file)
+                    except Exception as exc:
+                        logger.warning("load_document_failed file=%s err=%s", rel_path, exc)
+                        failed_files += 1
+                        continue
+
+                    if rel_path in old_by_source:
+                        col.delete(ids=old_by_source[rel_path]["ids"])
+
+                    pieces = split_sections_to_chunks(doc_file.stem, sections)
+                    if not pieces:
+                        continue
+
+                    ids = [f"{rel_path}#c{i}" for i in range(len(pieces))]
+                    docs = [p["text"] for p in pieces]
+                    metas = [
+                        {
+                            "source": rel_path,
+                            "title": doc_file.stem,
+                            "section": p["section"],
+                            "chunk_index": i,
+                            "file_hash": file_hash,
+                            "doc_type": suffix,
+                        }
+                        for i, p in enumerate(pieces)
+                    ]
+                    col.upsert(ids=ids, documents=docs, embeddings=embed_docs(docs), metadatas=metas)
+                    updated_files += 1
+
+        deleted_sources = set(old_by_source.keys()) - current_sources
+        for src in deleted_sources:
+            col.delete(ids=old_by_source[src]["ids"])
+
+        if updated_files > 0 or deleted_sources:
+            self._bm25_cache = None
+
+        return {
+            "updated_files": updated_files,
+            "skipped_files": skipped_files,
+            "deleted_files": len(deleted_sources),
+            "failed_files": failed_files,
+            "total_chunks": col.count(),
+        }
+
+    def _get_bm25_index(self) -> dict:
+        if self._bm25_cache is not None:
+            return self._bm25_cache
+
+        col = self._get_collection()
+        data = col.get(include=["documents", "metadatas"])
+        ids = data["ids"]
+        docs = data["documents"]
+        metas = data["metadatas"]
+
+        tokenized_corpus = [_tokenize(doc) for doc in docs]
+        bm25 = BM25Okapi(tokenized_corpus) if tokenized_corpus else None
+
+        by_pos = {(m["source"], m["chunk_index"]): doc for m, doc in zip(metas, docs)}
+        idx_by_id = {cid: m["chunk_index"] for cid, m in zip(ids, metas)}
+        self._bm25_cache = {
+            "bm25": bm25,
+            "ids": ids,
+            "docs": docs,
+            "metas": metas,
+            "by_pos": by_pos,
+            "idx_by_id": idx_by_id,
+        }
+        return self._bm25_cache
+
+    def _search_keyword(self, query: str, top_k: int) -> list[dict]:
+        index = self._get_bm25_index()
+        if not index["bm25"]:
+            return []
+
+        query_tokens = _tokenize(query)
+        if not query_tokens:
+            return []
+
+        scores = index["bm25"].get_scores(query_tokens)
+        scored_indices = sorted(
+            (i for i, s in enumerate(scores) if s > 0),
+            key=lambda i: scores[i],
+            reverse=True,
+        )[:top_k]
+
+        return [
+            {
+                "id": index["ids"][i],
+                "title": index["metas"][i]["title"],
+                "section": index["metas"][i]["section"],
+                "source": index["metas"][i]["source"],
+                "content": index["docs"][i],
+                "bm25_score": round(float(scores[i]), 3),
+            }
+            for i in scored_indices
+        ]
+
+    def _search_vector(self, query: str, top_k: int, max_distance: float = KB_MAX_DISTANCE) -> list[dict]:
+        col = self._get_collection()
+        total = col.count()
+        if total == 0:
+            return []
+
+        res = col.query(
+            query_embeddings=[embed_query(query)],
+            n_results=min(top_k, total),
+        )
+
+        hits = []
+        for cid, doc, meta, dist in zip(
+            res["ids"][0], res["documents"][0], res["metadatas"][0], res["distances"][0]
+        ):
+            if dist <= max_distance:
+                hits.append({
+                    "id": cid,
+                    "title": meta["title"],
+                    "section": meta["section"],
+                    "source": meta["source"],
+                    "content": doc,
+                    "distance": round(float(dist), 3),
+                })
+        return hits
+
+    @staticmethod
+    def _diversify_by_source(items: list[dict], top_k: int, max_per_source: int = 2) -> list[dict]:
+        selected: list[dict] = []
+        overflow: list[dict] = []
+        counts: dict[str, int] = {}
+
+        for item in items:
+            src = item.get("source", "")
+            if counts.get(src, 0) < max_per_source:
+                selected.append(item)
+                counts[src] = counts.get(src, 0) + 1
+                if len(selected) >= top_k:
+                    return selected
+            else:
+                overflow.append(item)
+
+        for item in overflow:
+            selected.append(item)
+            if len(selected) >= top_k:
+                break
+        return selected
+
+    def _expand_neighbors(self, hits: list[dict], expand_top: int = 2, window: int = 1) -> list[dict]:
+        index = self._get_bm25_index()
+        by_pos = index["by_pos"]
+        idx_by_id = index["idx_by_id"]
+
+        claimed: set[tuple[str, int]] = {
+            (h["source"], idx_by_id[h["id"]])
+            for h in hits
+            if h["id"] in idx_by_id
+        }
+
+        expanded = []
+        for i, item in enumerate(hits):
+            copied = dict(item)
+            if i < expand_top and item["id"] in idx_by_id:
+                src = item["source"]
+                center = idx_by_id[item["id"]]
+                parts = []
+                for pos in range(center - window, center + window + 1):
+                    key = (src, pos)
+                    if pos != center and key in claimed:
+                        continue
+                    text = by_pos.get(key)
+                    if text:
+                        parts.append(text)
+                        claimed.add(key)
+                if parts:
+                    copied["content"] = "\n\n".join(parts)
+            expanded.append(copied)
+        return expanded
+
+    def search(
+        self,
+        query: str,
+        top_k: int = KB_TOP_K,
+        use_rerank: bool = ENABLE_RERANK,
+    ) -> list[dict]:
+        """执行 BM25 + 向量双路召回 -> RRF 融合 -> Rerank 精排 -> 来源多样性 + 邻域扩展。"""
+        kw_hits = self._search_keyword(query, top_k=HYBRID_RECALL_K)
+        vec_hits = self._search_vector(query, top_k=HYBRID_RECALL_K)
+
+        fused: dict[str, dict] = {}
+        for rank, item in enumerate(kw_hits, start=1):
+            cid = item["id"]
+            entry = fused.setdefault(
+                cid,
+                {
+                    "id": cid,
+                    "title": item["title"],
+                    "section": item["section"],
+                    "source": item["source"],
+                    "content": item["content"],
+                    "rrf_score": 0.0,
+                    "kw_rank": None,
+                    "vec_rank": None,
+                    "distance": None,
+                },
+            )
+            entry["kw_rank"] = rank
+            entry["rrf_score"] += 1.0 / (RRF_K + rank)
+
+        for rank, item in enumerate(vec_hits, start=1):
+            cid = item["id"]
+            entry = fused.setdefault(
+                cid,
+                {
+                    "id": cid,
+                    "title": item["title"],
+                    "section": item["section"],
+                    "source": item["source"],
+                    "content": item["content"],
+                    "rrf_score": 0.0,
+                    "kw_rank": None,
+                    "vec_rank": None,
+                    "distance": None,
+                },
+            )
+            entry["vec_rank"] = rank
+            entry["distance"] = item["distance"]
+            entry["rrf_score"] += 1.0 / (RRF_K + rank)
+
+        candidates = sorted(fused.values(), key=lambda x: x["rrf_score"], reverse=True)
+        for c in candidates:
+            c["rrf_score"] = round(c["rrf_score"], 4)
+
+        high_confidence = (
+            bool(kw_hits)
+            and bool(vec_hits)
+            and kw_hits[0]["id"] == vec_hits[0]["id"]
+        )
+
+        if use_rerank and len(candidates) > 1 and not high_confidence:
+            top_candidates = candidates[:RERANK_CANDIDATES]
+            ranked = rerank_hits(query, top_candidates, top_k=len(top_candidates))
+            final_hits = self._diversify_by_source(ranked, top_k=top_k, max_per_source=2)
+            for h in final_hits:
+                h["short_circuited"] = False
+            logger.info(
+                "hybrid_search query=%r kw=%d vec=%d rrf=%d -> rerank top=%d",
+                query, len(kw_hits), len(vec_hits), len(top_candidates), len(final_hits),
+            )
+            return self._expand_neighbors(final_hits, expand_top=2, window=1)
+
+        if high_confidence:
+            logger.info("hybrid_search query=%r high_confidence shortcut (skip rerank)", query)
+        diverse_hits = self._diversify_by_source(candidates, top_k=top_k, max_per_source=2)
+        for h in diverse_hits:
+            h["short_circuited"] = high_confidence
+        return self._expand_neighbors(diverse_hits, expand_top=2, window=1)

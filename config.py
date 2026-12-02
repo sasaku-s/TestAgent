@@ -1,83 +1,168 @@
 """
 【模块 1：全局配置中心 config.py】
-支持通过环境变量覆盖知识库路径与模型缓存目录，开箱即用，同时兼容本地 Obsidian Vault。
+支持 `.env` 自动加载 + `workspace.yaml` 多资料库隔离 + 环境变量覆盖（优先级：环境变量 > .env > workspace.yaml > 默认值）。
 """
 
 import os
 from pathlib import Path
 
-# ==================== 【块 1】路径配置（环境变量优先，默认使用项目内目录） ====================
-PROJECT_DIR = Path(__file__).parent
+import yaml
+from dotenv import load_dotenv
 
-# 知识库根目录：默认读取项目自带的 ./docs；也可设置环境变量 KNOWLEDGE_BASE_DIR 指向 Obsidian Vault
-VAULT_DIR = Path(os.environ.get("KNOWLEDGE_BASE_DIR", str(PROJECT_DIR / "docs")))
+# ==================== 【块 1】加载 .env 与 workspace.yaml ====================
+PROJECT_DIR = Path(__file__).resolve().parent
+# override=False：保证外部传入的环境变量（如 Docker / CLI）优先级高于 .env
+load_dotenv(PROJECT_DIR / ".env", override=False)
 
-# 当 VAULT_DIR 下存在这些子目录时按目录筛选；若都不存在则自动扫描 VAULT_DIR 下全部 .md 文件
-INCLUDE_DIRS = [
-    "01 Python词句",
-    "02 Agent代码讲解",
-    "04 方法与工具",
-    "05 Agent项目笔记",
-    "06 项目文档",
-    "07 开发名词",
-    "09 项目实战",
-    "10 练习",
-    "11 LangGraph 实战",
-]
 
-# 排除纯链接汇总页，避免干扰正文检索
-EXCLUDE_FILES = {"开发名词索引", "索引", "速查索引", "每日总结索引"}
+def _resolve_path(raw: str | Path, base: Path) -> Path:
+    p = Path(raw).expanduser()
+    return p if p.is_absolute() else (base / p).resolve()
+
+
+def _load_workspace_config() -> tuple[dict, Path, Path | None]:
+    explicit = os.environ.get("WORKSPACE_CONFIG", "").strip()
+    if explicit:
+        cfg_path = _resolve_path(explicit, PROJECT_DIR)
+        if not cfg_path.exists():
+            raise FileNotFoundError(f"指定的 WORKSPACE_CONFIG 不存在：{cfg_path}")
+    else:
+        default_cfg = PROJECT_DIR / "workspace.yaml"
+        if not default_cfg.exists():
+            return {}, PROJECT_DIR, None
+        cfg_path = default_cfg
+
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"workspace 配置文件格式错误（应为 YAML 字典）：{cfg_path}")
+    return raw, cfg_path.parent, cfg_path
+
+
+_WS_CFG, CONFIG_BASE_DIR, WORKSPACE_CONFIG_PATH = _load_workspace_config()
+_STORAGE_CFG = _WS_CFG.get("storage") if isinstance(_WS_CFG.get("storage"), dict) else {}
+
+# ==================== 【块 2】知识库档案与存储隔离路径 ====================
+WORKSPACE_NAME = str(_WS_CFG.get("name") or "通用知识库助手").strip()
+WORKSPACE_DESCRIPTION = str(
+    _WS_CFG.get("description")
+    or "支持多格式文档（Markdown / TXT / PDF / Word / Excel / CSV）检索与问答的通用知识库。"
+).strip()
+
+_env_kb_dirs = os.environ.get("KNOWLEDGE_BASE_DIR", "").strip()
+if _env_kb_dirs:
+    _raw_docs_dirs = [part.strip() for part in _env_kb_dirs.split(os.pathsep) if part.strip()]
+    _docs_base = PROJECT_DIR
+else:
+    _yaml_dirs = _WS_CFG.get("docs_dirs")
+    if isinstance(_yaml_dirs, str):
+        _raw_docs_dirs = [_yaml_dirs]
+    elif isinstance(_yaml_dirs, list) and _yaml_dirs:
+        _raw_docs_dirs = [str(d).strip() for d in _yaml_dirs if str(d).strip()]
+    else:
+        _raw_docs_dirs = ["./docs"]
+    _docs_base = CONFIG_BASE_DIR
+
+DOCS_DIRS: list[Path] = [_resolve_path(d, _docs_base) for d in _raw_docs_dirs]
+
+_raw_include_dirs = _WS_CFG.get("include_dirs") or []
+INCLUDE_DIRS: list[str] = [str(d).strip() for d in _raw_include_dirs if str(d).strip()]
+
+_raw_excludes = _WS_CFG.get("exclude_patterns")
+if isinstance(_raw_excludes, list):
+    EXCLUDE_PATTERNS: list[str] = [str(p).strip() for p in _raw_excludes if str(p).strip()]
+else:
+    EXCLUDE_PATTERNS = ["~$*", ".git/*"]
+
 SUPPORTED_EXTS = {".md", ".txt", ".pdf", ".docx", ".xlsx", ".csv"}
 
-# Chroma 向量库本地持久化目录（支持通过环境变量 CHROMA_DIR 隔离评测库）
-CHROMA_DIR = Path(os.environ.get("CHROMA_DIR", str(PROJECT_DIR / "chroma_db")))
+STORAGE_BACKEND = (
+    os.environ.get("STORAGE_BACKEND") or str(_STORAGE_CFG.get("backend") or "chroma")
+).strip().lower()
 
-# 运行时用户数据目录（联网开关 web.json、对话压缩归档 archive/）
-DATA_DIR = PROJECT_DIR / "data"
-UPLOAD_DIR = DATA_DIR / "uploads"
+_env_storage_dir = os.environ.get("STORAGE_DIR", "").strip()
+if _env_storage_dir:
+    STORAGE_DIR = _resolve_path(_env_storage_dir, PROJECT_DIR)
+elif _STORAGE_CFG.get("storage_dir"):
+    STORAGE_DIR = _resolve_path(str(_STORAGE_CFG["storage_dir"]), CONFIG_BASE_DIR)
+else:
+    STORAGE_DIR = PROJECT_DIR / "data" / "default"
 
-# 本地 Embedding / Rerank 模型缓存目录（可通过 MODEL_CACHE_DIR 复用本机已有缓存）
-MODEL_CACHE_DIR = Path(os.environ.get("MODEL_CACHE_DIR", str(PROJECT_DIR / "models")))
+# 统一收口运行时目录：换库时向量库、会话存档、联网状态、上传/导出文件全部物理隔离
+DATA_DIR: Path = STORAGE_DIR
+UPLOAD_DIR: Path = STORAGE_DIR / "uploads"
 
-# ==================== 【块 2】Embedding 模型与切块参数 ====================
-EMBED_MODEL = "BAAI/bge-small-zh-v1.5"
-QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章："
+_env_chroma_dir = os.environ.get("CHROMA_DIR", "").strip()
+CHROMA_DIR: Path = (
+    _resolve_path(_env_chroma_dir, PROJECT_DIR)
+    if _env_chroma_dir
+    else (STORAGE_DIR / "chroma_db")
+)
 
+_env_prompt = os.environ.get("PROMPT_FILE", "").strip()
+if _env_prompt:
+    PROMPT_FILE = _resolve_path(_env_prompt, PROJECT_DIR)
+elif _WS_CFG.get("prompt_file"):
+    PROMPT_FILE = _resolve_path(str(_WS_CFG["prompt_file"]), CONFIG_BASE_DIR)
+else:
+    PROMPT_FILE = PROJECT_DIR / "prompts" / "system_default.txt"
+
+_env_model_cache = os.environ.get("MODEL_CACHE_DIR", "").strip()
+MODEL_CACHE_DIR: Path = (
+    _resolve_path(_env_model_cache, PROJECT_DIR)
+    if _env_model_cache
+    else (PROJECT_DIR / "models")
+)
+
+EXPORT_FONT_PATH = os.environ.get("EXPORT_FONT_PATH", "").strip()
+
+# ==================== 【块 3】可插拔 Embedding & Rerank 配置 ====================
+EMBED_PROVIDER = os.environ.get("EMBED_PROVIDER", "local").strip().lower()
+EMBED_MODEL = os.environ.get("EMBED_MODEL", "BAAI/bge-small-zh-v1.5").strip()
+EMBED_API_BASE = os.environ.get("EMBED_API_BASE", "").strip()
+EMBED_API_KEY = os.environ.get("EMBED_API_KEY", "").strip()
+QUERY_INSTRUCTION = os.environ.get(
+    "EMBED_QUERY_INSTRUCTION",
+    "为这个句子生成表示以用于检索相关文章：",
+)
+
+RERANK_PROVIDER = os.environ.get("RERANK_PROVIDER", "local").strip().lower()
+RERANK_MODEL = os.environ.get("RERANK_MODEL", "BAAI/bge-reranker-base").strip()
+RERANK_API_BASE = os.environ.get("RERANK_API_BASE", "").strip()
+RERANK_API_KEY = os.environ.get("RERANK_API_KEY", "").strip()
+ENABLE_RERANK = RERANK_PROVIDER != "none"
+
+# ==================== 【块 4】切块、混合检索与记忆阈值 ====================
 CHUNK_SIZE = 400
 CHUNK_OVERLAP = 60
 MIN_CHUNK_CHARS = 20
 
-# ==================== 【块 3】混合检索、Rerank 与记忆阈值 ====================
 HYBRID_RECALL_K = 20         # BM25 和向量检索各召回前 20 条（必须明显大于最终 TOP_K）
 RRF_K = 60                   # RRF 倒数排名融合平滑常数：score += 1 / (60 + rank)
-RERANK_CANDIDATES = 12       # RRF 融合后送进 Rerank 交叉编码器精排的候选条数
-NOTES_TOP_K = 4              # 最终喂给大模型的笔记块数量
-NOTES_MAX_DISTANCE = 0.70    # 向量召回阶段的宽松余弦距离上限（精排交给 Rerank）
+RERANK_CANDIDATES = 12       # RRF 融合后送进 Rerank 精排的候选条数
+KB_TOP_K = 4                 # 最终喂给大模型的知识块数量
+KB_MAX_DISTANCE = 0.70       # 向量召回阶段的宽松余弦距离上限（精排交给 Rerank）
 
-ENABLE_RERANK = True         # 是否启用交叉编码器精排（离线或加载失败时会自动降级为 RRF）
-RERANK_MODEL = "BAAI/bge-reranker-base"
 CRAG_MIN_SCORE = 0.30        # Rerank 最高分低于此值，判定为首次检索可能搜偏
 CRAG_MAX_RETRIES = 1         # 单轮最多自动改写重搜 1 次，防止超纲题死循环
 
 MEMORY_TOP_K = 3             # 每次查长期记忆默认返回最相关的 3 条
 MEMORY_MAX_DISTANCE = 0.55   # 长期记忆余弦距离上限（宁缺毋滥，防无关记忆误导模型）
-MEMORY_CONFLICT_TOP_K = 5         # 写入前最多捞出最相近的 5 条旧记忆做冲突比对
+MEMORY_CONFLICT_TOP_K = 5    # 写入前最多捞出最相近的 5 条旧记忆做冲突比对
 MEMORY_CONFLICT_MAX_DISTANCE = 0.65
-MEMORY_CONFLICT_TOP_K =5     # 写入前最多捞5条最相近的5条旧记忆做冲突对比
-MEMORY_CONFLICT_MAX_DISTANCE=0.65
 
-
-# ==================== 【块 4】大模型 API 配置 ====================
-LLM_MODEL = os.environ.get("LLM_MODEL", "deepseek-chat")
-LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.deepseek.com")
+# ==================== 【块 5】大模型 API 配置 ====================
+LLM_API_KEY = (
+    os.environ.get("LLM_API_KEY") or os.environ.get("DEEPSEEK_API_KEY") or ""
+).strip()
+LLM_MODEL = os.environ.get("LLM_MODEL", "deepseek-chat").strip()
+LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.deepseek.com").strip()
 LLM_TIMEOUT = 30.0           # 单次请求超时 30 秒，防止外部接口卡死
 LLM_MAX_RETRIES = 2          # 遇到网络抖动自动重试 2 次
 MAX_HISTORY_MESSAGES = 20    # 每次发给模型最多保留最近 20 条消息，防止爆 Token
 RECURSION_LIMIT = 10         # LangGraph 单轮最多走 10 步，防止模型死循环调工具
 
-# ==================== 【块 5】上下文滚动摘要压缩配置 ====================
+# ==================== 【块 6】上下文滚动摘要与 Observation Masking ====================
 COMPRESS_TRIGGER_CHARS = 12000  # 历史总字数超过该阈值时触发摘要压缩
 COMPRESS_KEEP_TURNS = 4         # 压缩后保留最近 4 轮完整原文（按用户消息切分）
 SUMMARY_HARD_CAP = 2000         # 摘要正文硬上限，防止摘要自己越滚越大
-TOOL_MASK_MIN_CHARS=300
-
+TOOL_MASK_MIN_CHARS = 300       # 超过该字数的旧轮次工具返回会被折叠为占位摘要

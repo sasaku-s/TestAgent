@@ -1,13 +1,13 @@
 """
 【模块 5：LangChain + LangGraph Agent 核心架构 agent.py】
-把“流程大脑（LangGraph）”和“语义资料柜（Chroma 知识库 + 长期记忆）”通过 @tool 拼在一起。
+把“流程大脑（LangGraph）”和“可插拔存储后端（DocumentStore + MemoryStore）”通过 @tool 拼在一起。
 
 架构 5 块骨架：
-1. AgentState：继承 MessagesState，挂载后端注入的 user_id
-2. 4 个 @tool：查 Obsidian 笔记、记长期记忆、查长期记忆、高危清空记忆（带 interrupt 审批）
-3. 模型节点 call_model：注入系统提示词 + 裁剪最近 20 条消息 + 计时日志
-4. StateGraph 编排：model <-> tools 条件循环 + ToolNode 异常兜底 + InMemorySaver 短期对话存档
-5. 生产入口 chat_turn：per-thread 并发锁 + recursion_limit 防死循环 + Command 审批恢复
+1. AgentState：继承 MessagesState，挂载后端注入的 user_id、滚动摘要与 CRAG 重试状态
+2. 工具集组装：知识库检索（content_and_artifact）、多租户长期记忆（含冲突消解与 interrupt 审批）、可控联网与文档导出
+3. 模型节点 call_model：静态系统提示词 + 运行时 XML 上下文 + 裁剪最近 20 条消息 + 旧轮次 Observation Masking
+4. StateGraph 编排：compress -> model <-> tools -> rewrite 条件循环 + SqliteSaver 短期对话存档
+5. 生产入口 chat_turn_stream：per-thread 并发锁 + recursion_limit 防死循环 + Command 审批恢复
 """
 
 import logging
@@ -31,15 +31,19 @@ from config import (
     CRAG_MAX_RETRIES,
     CRAG_MIN_SCORE,
     DATA_DIR,
+    KB_TOP_K,
+    LLM_API_KEY,
     LLM_BASE_URL,
     LLM_MAX_RETRIES,
     LLM_MODEL,
     LLM_TIMEOUT,
     MAX_HISTORY_MESSAGES,
-    NOTES_TOP_K,
+    PROMPT_FILE,
     RECURSION_LIMIT,
+    WORKSPACE_DESCRIPTION,
+    WORKSPACE_NAME,
 )
-from core.knowledge_base import search_notes
+from core.storage import get_document_store
 from tools import build_toolsets
 
 # ==================== 【块 1】可观测日志配置（写入文件，不刷屏终端） ====================
@@ -71,13 +75,12 @@ class AgentState(MessagesState):
 
 # ==================== 【块 3】配置大模型、按领域组装工具集与动态绑定 ====================
 def _build_base_llm():
-    api_key = os.environ.get("DEEPSEEK_API_KEY")
-    if not api_key:
-        raise RuntimeError("未检测到环境变量 DEEPSEEK_API_KEY，请先配置后再运行。")
+    if not LLM_API_KEY:
+        raise RuntimeError("未检测到环境变量 LLM_API_KEY（或 DEEPSEEK_API_KEY），请先在 .env 或环境变量中配置。")
     return ChatOpenAI(
         model=LLM_MODEL,
         base_url=LLM_BASE_URL,
-        api_key=api_key,
+        api_key=LLM_API_KEY,
         timeout=LLM_TIMEOUT,
         max_retries=LLM_MAX_RETRIES,
     )
@@ -89,8 +92,12 @@ CORE_TOOLS, WEB_TOOLS, TOOLS = build_toolsets(base_llm)
 llm_core = base_llm.bind_tools(CORE_TOOLS)
 llm_web = base_llm.bind_tools(TOOLS)
 
-PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "system_v2.txt"
-BASE_SYSTEM_PROMPT = PROMPT_PATH.read_text(encoding="utf-8").strip()
+BASE_SYSTEM_PROMPT = (
+    PROMPT_FILE.read_text(encoding="utf-8")
+    .strip()
+    .replace("{workspace_name}", WORKSPACE_NAME)
+    .replace("{workspace_description}", WORKSPACE_DESCRIPTION)
+)
 
 
 def compress_context(state: AgentState) -> dict:
@@ -165,7 +172,7 @@ def route_after_tools(state: AgentState) -> str:
     for msg in reversed(state["messages"]):
         if getattr(msg, "type", "") != "tool":
             break
-        if getattr(msg, "name", "") == "search_obsidian_notes":
+        if getattr(msg, "name", "") == "search_knowledge_base":
             artifact = getattr(msg, "artifact", None)
             if isinstance(artifact, dict):
                 if artifact.get("short_circuited"):
@@ -189,12 +196,12 @@ def rewrite_and_rescan(state: AgentState) -> dict:
     )
     rewrite_prompt = (
         f"用户提问：{last_user}\n"
-        "刚才的笔记库检索精排得分偏低。请提取或改写为 2~4 个更精准的中英文技术关键词（只输出关键词，空格隔开）："
+        "刚才的知识库检索精排得分偏低。请提取或改写为 2~4 个更精准的关键词（只输出关键词，空格隔开）："
     )
     new_query = str(base_llm.invoke([HumanMessage(content=rewrite_prompt)]).content).strip()
     logger.info("crag_rewrite original=%r -> new_query=%r", last_user, new_query)
 
-    hits = search_notes(query=new_query, top_k=NOTES_TOP_K)
+    hits = get_document_store().search(query=new_query, top_k=KB_TOP_K)
     if not hits:
         return {"crag_retries": state.get("crag_retries", 0) + 1}
 

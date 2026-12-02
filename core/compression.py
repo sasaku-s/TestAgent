@@ -193,7 +193,7 @@ def save_summary(path: Path, text: str) -> None:
 
 # 块5 旧轮次工具输出折叠
 def _extract_tool_sources(text:str) ->list[str]:
-    """从 search_obsidian_notes 的输出抽出出处标题，折叠后模型仍知道之前查过哪些笔记"""
+    """从 search_knowledge_base 的输出抽出出处标题，折叠后模型仍知道之前查过哪些文档"""
     seen:list[str]=[]
     for title in re.findall(r"出处：([^（\n]+)",text):
         title =title.strip()

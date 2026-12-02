@@ -1,29 +1,37 @@
 """
 【模块 7：Streamlit 可视化前端 web_ui.py】
-直接复用 agent.chat_turn_stream、webswitch 与 knowledge_base.sync_obsidian_notes：
+直接复用 agent.chat_turn_stream、webswitch 与 core.storage.get_document_store：
 1. 启动预热（@st.cache_resource）避免重复同步与并发冷启动竞态
-2. 侧边栏：多租户 user_id 切换、受控联网开关、多格式文档上传与管理
+2. 侧边栏：多租户 user_id 切换、受控联网开关、多格式文档上传与管理、导出文档下载
 3. 主聊天区：st.status 折叠工具轨迹（含 CRAG 自动改写重搜）+ 流式打字机输出
 4. 高危操作审批卡片：响应 LangGraph interrupt() 并通过 Command(resume=...) 续跑
 """
 
 from pathlib import Path
+import time
 
 import streamlit as st
 from langgraph.types import Command
 
-from core import exporter, webswitch
 from agent import chat_turn_stream
-from config import SUPPORTED_EXTS, UPLOAD_DIR
-from core.knowledge_base import sync_obsidian_notes
+from config import (
+    EMBED_PROVIDER,
+    RERANK_PROVIDER,
+    STORAGE_BACKEND,
+    SUPPORTED_EXTS,
+    UPLOAD_DIR,
+    WORKSPACE_NAME,
+)
+from core import exporter, webswitch
+from core.storage import get_document_store
 
-st.set_page_config(page_title="Obsidian Agentic RAG", page_icon="📚", layout="wide")
+st.set_page_config(page_title=WORKSPACE_NAME, page_icon="📚", layout="wide")
 
 
 # ==================== 【块 1】启动预热（进程级只同步一次） ====================
 @st.cache_resource
 def init_kb() -> dict:
-    return sync_obsidian_notes()
+    return get_document_store().sync()
 
 
 init_kb()
@@ -37,6 +45,7 @@ if "pending_interrupt" not in st.session_state:
 # ==================== 【块 2】左侧边栏：多租户、联网开关、文档上传 ====================
 with st.sidebar:
     st.header("⚙️ 控制台")
+    st.caption(f"存储：`{STORAGE_BACKEND}` | Embed：`{EMBED_PROVIDER}` | Rerank：`{RERANK_PROVIDER}`")
 
     # 1) 多租户切换
     preset = st.selectbox("当前用户（多租户隔离）", ["alice", "bob", "自定义..."])
@@ -51,7 +60,7 @@ with st.sidebar:
     # 2) 受控联网开关
     st.subheader("🌐 受控联网开关")
     if webswitch.is_on(user_id):
-        left_min = int((webswitch.until(user_id) - __import__("time").time()) / 60) + 1
+        left_min = int((webswitch.until(user_id) - time.time()) / 60) + 1
         st.success(f"当前状态：已开启（约 {left_min} 分钟后自动关闭）")
         if st.button("立即关闭联网", use_container_width=True):
             webswitch.set_minutes(user_id, 0)
@@ -79,7 +88,7 @@ with st.sidebar:
             safe_name = Path(uf.name).name
             (UPLOAD_DIR / safe_name).write_bytes(uf.getvalue())
             saved_names.append(safe_name)
-        stats = sync_obsidian_notes()
+        stats = get_document_store().sync()
         st.toast(
             f"已保存 {len(saved_names)} 个文件 | 更新 {stats['updated_files']} 篇，失败 {stats.get('failed_files', 0)} 篇"
         )
@@ -95,14 +104,14 @@ with st.sidebar:
                     c1.caption(fp.name)
                     if c2.button("删", key=f"del_{fp.name}"):
                         fp.unlink(missing_ok=True)
-                        sync_obsidian_notes()
+                        get_document_store().sync()
                         st.rerun()
 
     st.divider()
 
     # 4) 手动全量增量同步
     if st.button("🔄 重新同步知识库", use_container_width=True):
-        stats = sync_obsidian_notes()
+        stats = get_document_store().sync()
         st.toast(
             f"同步完成：更新 {stats['updated_files']}，跳过 {stats['skipped_files']}，"
             f"删除 {stats['deleted_files']}，总块数 {stats['total_chunks']}"
@@ -130,8 +139,10 @@ with st.sidebar:
 
 
 # ==================== 【块 3】主聊天区与流式消费 ====================
-st.title("📚 Obsidian Agentic RAG")
-st.caption(f"当前用户：`{user_id}`  |  会话线程：`{thread_id}`  |  混合检索 + Rerank + CRAG + 长期记忆")
+st.title(f"📚 {WORKSPACE_NAME}")
+st.caption(
+    f"当前用户：`{user_id}`  |  会话线程：`{thread_id}`  |  混合检索 + Rerank + CRAG + 长期记忆"
+)
 
 history = st.session_state.histories.setdefault(user_id, [])
 

@@ -15,7 +15,7 @@ def web_search_tool(
 ) -> str:
     """
     在公网搜索资料（仅在用户通过 /web on 开启联网后可用）。
-    适用于本地 Obsidian 笔记查不到或需要最新外部资料的场景。
+    适用于本地知识库查不到或需要最新外部资料的场景。
     """
     if not webswitch.is_on(user_id):
         return webswitch.OFF_MESSAGE

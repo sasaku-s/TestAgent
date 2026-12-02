@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 
 from core import webswitch
-from config import DATA_DIR
+from config import DATA_DIR, EXPORT_FONT_PATH
 
 EXPORT_FORMATS = {"md", "docx", "pdf"}
 MAX_EXPORT_CHARS = 30000
@@ -176,10 +176,20 @@ def _write_docx(path: Path, title: str, content: str) -> None:
 
 # ==================== 【块 3】渲染 PDF（PyMuPDF Story + 系统自带中文字体） ====================
 def _find_cjk_font() -> tuple[Path | None, str | None]:
-    """查找系统自带中文字体目录与文件名（优先 Windows 微软雅黑 / 黑体）。"""
+    """查找中文字体目录与文件名（优先 EXPORT_FONT_PATH，再探测 Windows / macOS / Linux）。"""
+    if EXPORT_FONT_PATH:
+        explicit = Path(EXPORT_FONT_PATH).expanduser()
+        if explicit.is_file():
+            return explicit.parent, explicit.name
+
     candidates = [
         (Path("C:/Windows/Fonts"), ["msyh.ttc", "simhei.ttf", "simsun.ttc"]),
+        (Path("/System/Library/Fonts"), ["PingFang.ttc", "STHeiti Light.ttc"]),
+        (Path("/System/Library/Fonts/Supplemental"), ["Songti.ttc", "Arial Unicode.ttf"]),
+        (Path("/Library/Fonts"), ["Arial Unicode.ttf"]),
         (Path("/usr/share/fonts"), ["NotoSansCJK-Regular.ttc", "wqy-zenhei.ttc"]),
+        (Path("/usr/share/fonts/opentype/noto"), ["NotoSansCJK-Regular.ttc"]),
+        (Path("/usr/share/fonts/truetype/wqy"), ["wqy-zenhei.ttc"]),
     ]
     for folder, names in candidates:
         if not folder.exists():
