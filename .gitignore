@@ -1,0 +1,30 @@
+# 向量库、数据库与本地模型缓存（切勿提交数据文件与大体积权重）
+chroma_db/
+models/
+data/
+*.db
+*.duckdb
+*.duckdb.wal
+*.sqlite3
+
+# Python 缓存与虚拟环境
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 环境变量与密钥
+.env
+*.local
+
+# 评测运行产物
+evals/results/
+
+# 系统与编辑器文件
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# 本地启动脚本
+*.bat
