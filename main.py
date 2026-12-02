@@ -31,7 +31,7 @@ if _ARGS.workspace_config:
     os.environ["WORKSPACE_CONFIG"] = _ARGS.workspace_config
 
 from agent import chat_turn_stream  # noqa: E402
-from config import EMBED_PROVIDER, RERANK_PROVIDER, STORAGE_BACKEND, WORKSPACE_NAME  # noqa: E402
+from config import EMBED_PROVIDER, EXTERNAL_DATABASES, RERANK_PROVIDER, STORAGE_BACKEND, WORKSPACE_NAME  # noqa: E402
 from core import webswitch  # noqa: E402
 from core.storage import get_document_store  # noqa: E402
 
@@ -44,7 +44,8 @@ def startup_sync() -> None:
         f"同步完成！新增/更新 {stats['updated_files']} 篇，"
         f"跳过未改动 {stats['skipped_files']} 篇，"
         f"清理已删除 {stats['deleted_files']} 篇，"
-        f"当前库内共 {stats['total_chunks']} 个知识块。\n"
+        f"当前库内共 {stats['total_chunks']} 个知识块，"
+        f"结构化数据表 {stats.get('total_tables', 0)} 张。\n"
     )
 
 
@@ -55,9 +56,10 @@ def run_cli() -> None:
     user_id = "alice"
     thread_id = f"session-{user_id}"
 
+    ext_names = ", ".join(db["name"] for db in EXTERNAL_DATABASES) or "无"
     print("=" * 60)
     print(f"{WORKSPACE_NAME}（LangGraph Agentic RAG）已启动")
-    print(f"后端：{STORAGE_BACKEND} | Embedding：{EMBED_PROVIDER} | Rerank：{RERANK_PROVIDER}")
+    print(f"后端：{STORAGE_BACKEND} | Embedding：{EMBED_PROVIDER} | Rerank：{RERANK_PROVIDER} | 外部库：{ext_names}")
     print(f"当前登录用户：{user_id}（会话：{thread_id}）")
     print("快捷命令：/user <名字> 切换用户 | /web on [分钟] / /web off 联网开关 | /sync 同步 | /quit 退出")
     print("=" * 60)

@@ -20,23 +20,27 @@ from config import (
     CHROMA_DIR,
     CHUNK_OVERLAP,
     CHUNK_SIZE,
+    DOC_TEXT_EXTS,
     DOCS_DIRS,
     EMBED_MODEL,
     ENABLE_RERANK,
     EXCLUDE_PATTERNS,
     HYBRID_RECALL_K,
     INCLUDE_DIRS,
+    INDEX_TABLE_SCHEMA_TO_KB,
     KB_MAX_DISTANCE,
     KB_TOP_K,
     MIN_CHUNK_CHARS,
     RERANK_CANDIDATES,
     RRF_K,
     SUPPORTED_EXTS,
+    TABULAR_ENABLED,
     UPLOAD_DIR,
 )
 from core.embedder import embed_docs, embed_query
 from core.loaders import load_document
 from core.reranker import rerank_hits
+from core.tabular import get_table_store
 
 logger = logging.getLogger("rag_agent")
 jieba.setLogLevel(logging.WARNING)
@@ -157,13 +161,14 @@ class ChromaDocumentStore:
         if UPLOAD_DIR.exists():
             scan_groups.append((UPLOAD_DIR, [UPLOAD_DIR], "uploads/", False))
 
+        active_exts = DOC_TEXT_EXTS if TABULAR_ENABLED else SUPPORTED_EXTS
         for root_dir, folders, prefix, apply_exclude in scan_groups:
             for folder in folders:
                 for doc_file in sorted(folder.rglob("*")):
                     if not doc_file.is_file() or doc_file.name.startswith("~$"):
                         continue
                     suffix = doc_file.suffix.lower()
-                    if suffix not in SUPPORTED_EXTS:
+                    if suffix not in active_exts:
                         continue
 
                     rel_inside = doc_file.relative_to(root_dir).as_posix()
@@ -208,6 +213,35 @@ class ChromaDocumentStore:
                     col.upsert(ids=ids, documents=docs, embeddings=embed_docs(docs), metadatas=metas)
                     updated_files += 1
 
+        tables_updated = 0
+        total_tables = 0
+        if TABULAR_ENABLED:
+            tab_stats = get_table_store().sync()
+            tables_updated = tab_stats["updated_files"]
+            total_tables = tab_stats["total_tables"]
+            if INDEX_TABLE_SCHEMA_TO_KB:
+                for card in get_table_store().build_schema_cards():
+                    src = f"table://{card['table_name']}"
+                    current_sources.add(src)
+                    if src in old_by_source and old_by_source[src]["hash"] == card["schema_hash"]:
+                        continue
+                    if src in old_by_source:
+                        col.delete(ids=old_by_source[src]["ids"])
+                    col.upsert(
+                        ids=[f"{src}#c0"],
+                        documents=[card["text"]],
+                        embeddings=embed_docs([card["text"]]),
+                        metadatas=[{
+                            "source": src,
+                            "title": f"数据表：{card['table_name']}",
+                            "section": "表结构与字段名片",
+                            "chunk_index": 0,
+                            "file_hash": card["schema_hash"],
+                            "doc_type": ".table_schema",
+                        }],
+                    )
+                    updated_files += 1
+
         deleted_sources = set(old_by_source.keys()) - current_sources
         for src in deleted_sources:
             col.delete(ids=old_by_source[src]["ids"])
@@ -221,6 +255,8 @@ class ChromaDocumentStore:
             "deleted_files": len(deleted_sources),
             "failed_files": failed_files,
             "total_chunks": col.count(),
+            "tables_updated": tables_updated,
+            "total_tables": total_tables,
         }
 
     def _get_bm25_index(self) -> dict:

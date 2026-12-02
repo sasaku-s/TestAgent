@@ -24,6 +24,7 @@ from config import (
 )
 from core import exporter, webswitch
 from core.storage import get_document_store
+from core.tabular import get_data_manager
 
 st.set_page_config(page_title=WORKSPACE_NAME, page_icon="📚", layout="wide")
 
@@ -114,8 +115,18 @@ with st.sidebar:
         stats = get_document_store().sync()
         st.toast(
             f"同步完成：更新 {stats['updated_files']}，跳过 {stats['skipped_files']}，"
-            f"删除 {stats['deleted_files']}，总块数 {stats['total_chunks']}"
+            f"删除 {stats['deleted_files']}，总块数 {stats['total_chunks']}，数据表 {stats.get('total_tables', 0)} 张"
         )
+
+    # 4.5) 已接入结构化数据表概览
+    tables_info = get_data_manager().list_tables()
+    with st.expander(f"📊 结构化数据表（{len(tables_info)}）", expanded=False):
+        if not tables_info:
+            st.caption("暂无本地表格或外部数据库表")
+        else:
+            for item in tables_info:
+                cnt_label = f"{item['row_count']} 行" if item["row_count"] is not None else "外部库"
+                st.caption(f"[{item['source']}] `{item['table_name']}`（{cnt_label}）")
 
     # 5) 已导出文档下载区（按 user_id 隔离）
     st.divider()

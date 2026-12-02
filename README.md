@@ -1,19 +1,23 @@
 # TestAgent
 
-可移植、多工作区隔离的企业级 Agentic RAG 实验骨架（与 `obsidian-agentic-rag` 完全隔离）。
+可移植、多数据源隔离的企业级 Agentic RAG 骨架（与 `obsidian-agentic-rag` 完全隔离）。
 
-## 核心特性
+## 双轨数据架构
 
-- **工作区档案隔离（`.env` + `workspace.yaml`）**：密钥与模型地址走 `.env`，资料库目录、忽略规则、人设模板与持久化目录（`chroma_db/`、`checkpoints.db`、`uploads/`、`users/`）按 `storage.storage_dir` 收口隔离。
-- **双模式可插拔 Embedding / Rerank**：支持 `local`（懒加载 `sentence-transformers`）与 `api`（OpenAI 兼容 `/embeddings`、标准 `/rerank` 接口），API 模式下无需加载 PyTorch。
-- **存储接口解耦（`core/storage/`）**：通过 `DocumentStore` / `MemoryStore` Protocol 将编排层、工具层与底层 Chroma 后端隔离，便于后续扩展 DuckDB、pgvector 或外部数据库。
-- **Agentic RAG 全流程**：BM25 + 向量双路召回、RRF 融合、Rerank 精排、邻域扩展、`content_and_artifact` CRAG 改写重搜、多租户长期记忆（语义冲突消解 + `interrupt()` 审批）、受控联网与多格式导出。
+1. **非结构化文档通道（`.md` / `.txt` / `.pdf` / `.docx`）→ 混合检索 RAG**：
+   - BM25 + Chroma 向量双路召回 → RRF 融合 → 可插拔 Rerank 精排 → 来源多样性与邻域扩展 → CRAG 自动改写重搜。
+2. **结构化表格与业务数据库通道（`.xlsx` / `.csv` + 外部只读数据库）→ SQL 精确分析**：
+   - 本地 Excel / CSV 经表头定位、末尾汇总行剥离与类型推断后增量同步进 **DuckDB**，同时把“表结构名片”写入 Chroma 辅助语义发现。
+   - 外部 SQLite / MySQL / PostgreSQL 通过 `workspace.yaml` 的 `databases` 配置挂接（连接串支持 `${ENV_VAR}` 引用 `.env`），支持 `allow_tables` / `deny_tables` 表级 ACL。
+   - 内置 4 道 SQL 安全护栏：仅允许单条 `SELECT` / `WITH`、拦截写操作与本地文件读取函数（如 `read_csv_auto`）、校验表级 ACL、强制最多返回 50 行。
+3. **可移植工作区与模型切换**：
+   - `.env` 管密钥与模型地址（`EMBED_PROVIDER=local|api`、`RERANK_PROVIDER=local|api|none`），`workspace.yaml` 管资料库目录、数据库连接与隔离存储路径。
 
 ## 快速开始
 
-1. 复制配置模板并填入 API Key：
+1. 复制配置模板并按需修改：
    - `.env.example` → `.env`
-   - `workspace.example.yaml` → `workspace.yaml`（可选，不建则使用内置默认配置）
+   - `workspace.example.yaml` → `workspace.yaml`（可选）
 2. 启动命令行或 Web 界面：
    ```bash
    python main.py

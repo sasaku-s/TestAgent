@@ -4,6 +4,7 @@
 """
 
 import os
+import re
 from pathlib import Path
 
 import yaml
@@ -18,6 +19,11 @@ load_dotenv(PROJECT_DIR / ".env", override=False)
 def _resolve_path(raw: str | Path, base: Path) -> Path:
     p = Path(raw).expanduser()
     return p if p.is_absolute() else (base / p).resolve()
+
+
+def _expand_env_vars(raw: str) -> str:
+    """将 ${VAR} 占位符替换为当前环境变量值（未设置时替换为空串）。"""
+    return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", lambda m: os.environ.get(m.group(1), ""), raw)
 
 
 def _load_workspace_config() -> tuple[dict, Path, Path | None]:
@@ -73,7 +79,9 @@ if isinstance(_raw_excludes, list):
 else:
     EXCLUDE_PATTERNS = ["~$*", ".git/*"]
 
-SUPPORTED_EXTS = {".md", ".txt", ".pdf", ".docx", ".xlsx", ".csv"}
+DOC_TEXT_EXTS = {".md", ".txt", ".pdf", ".docx"}
+TABULAR_EXTS = {".xlsx", ".csv"}
+SUPPORTED_EXTS = DOC_TEXT_EXTS | TABULAR_EXTS
 
 STORAGE_BACKEND = (
     os.environ.get("STORAGE_BACKEND") or str(_STORAGE_CFG.get("backend") or "chroma")
@@ -166,3 +174,64 @@ COMPRESS_TRIGGER_CHARS = 12000  # 历史总字数超过该阈值时触发摘要�
 COMPRESS_KEEP_TURNS = 4         # 压缩后保留最近 4 轮完整原文（按用户消息切分）
 SUMMARY_HARD_CAP = 2000         # 摘要正文硬上限，防止摘要自己越滚越大
 TOOL_MASK_MIN_CHARS = 300       # 超过该字数的旧轮次工具返回会被折叠为占位摘要
+
+# ==================== 【块 7】结构化表格（DuckDB）与外部只读数据库 ====================
+_TABULAR_CFG = _WS_CFG.get("tabular") if isinstance(_WS_CFG.get("tabular"), dict) else {}
+
+_env_tab_enabled = os.environ.get("TABULAR_ENABLED", "").strip().lower()
+if _env_tab_enabled:
+    TABULAR_ENABLED: bool = _env_tab_enabled in {"1", "true", "yes", "on"}
+else:
+    TABULAR_ENABLED = bool(_TABULAR_CFG.get("enabled", True))
+
+_env_duckdb = os.environ.get("DUCKDB_PATH", "").strip()
+if _env_duckdb:
+    DUCKDB_PATH: Path = _resolve_path(_env_duckdb, PROJECT_DIR)
+elif _TABULAR_CFG.get("duckdb_path"):
+    DUCKDB_PATH = _resolve_path(str(_TABULAR_CFG["duckdb_path"]), CONFIG_BASE_DIR)
+else:
+    DUCKDB_PATH = STORAGE_DIR / "tables.duckdb"
+
+INDEX_TABLE_SCHEMA_TO_KB: bool = bool(_TABULAR_CFG.get("index_schema_to_kb", True))
+
+
+def _parse_external_databases() -> list[dict]:
+    raw_list = _WS_CFG.get("databases") or []
+    if not isinstance(raw_list, list):
+        raise ValueError("workspace.yaml 中的 databases 必须是列表。")
+
+    parsed: list[dict] = []
+    seen_names: set[str] = set()
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        if name.lower() in {"local", "all"}:
+            raise ValueError(f"外部数据库别名不能使用保留字 '{name}'（保留字：local / all）。")
+        if name in seen_names:
+            raise ValueError(f"外部数据库别名重复：{name}")
+
+        raw_url = str(item.get("url") or "").strip()
+        expanded_url = _expand_env_vars(raw_url).strip()
+        if not expanded_url:
+            continue
+
+        allow = {str(t).strip().lower() for t in (item.get("allow_tables") or []) if str(t).strip()}
+        deny = {str(t).strip().lower() for t in (item.get("deny_tables") or []) if str(t).strip()}
+        parsed.append({
+            "name": name,
+            "description": str(item.get("description") or "").strip(),
+            "url": expanded_url,
+            "allow_tables": allow,
+            "deny_tables": deny,
+        })
+        seen_names.add(name)
+    return parsed
+
+
+EXTERNAL_DATABASES: list[dict] = _parse_external_databases()
+
+SQL_MAX_ROWS = 50
+SQL_TIMEOUT_SECONDS = 10
