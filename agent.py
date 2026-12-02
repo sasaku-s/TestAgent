@@ -1,0 +1,331 @@
+"""
+【模块 5：LangChain + LangGraph Agent 核心架构 agent.py】
+把“流程大脑（LangGraph）”和“语义资料柜（Chroma 知识库 + 长期记忆）”通过 @tool 拼在一起。
+
+架构 5 块骨架：
+1. AgentState：继承 MessagesState，挂载后端注入的 user_id
+2. 4 个 @tool：查 Obsidian 笔记、记长期记忆、查长期记忆、高危清空记忆（带 interrupt 审批）
+3. 模型节点 call_model：注入系统提示词 + 裁剪最近 20 条消息 + 计时日志
+4. StateGraph 编排：model <-> tools 条件循环 + ToolNode 异常兜底 + InMemorySaver 短期对话存档
+5. 生产入口 chat_turn：per-thread 并发锁 + recursion_limit 防死循环 + Command 审批恢复
+"""
+
+import logging
+import os
+import sqlite3
+import threading
+import time
+import weakref
+from pathlib import Path
+
+from langchain_core.messages import HumanMessage, RemoveMessage, SystemMessage
+from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.graph import MessagesState, START, StateGraph
+from langgraph.prebuilt import ToolNode, tools_condition
+from langgraph.types import Command
+
+from core import webswitch
+from core.compression import compress_messages, mask_old_tool_messages, needs_compression
+from config import (
+    CRAG_MAX_RETRIES,
+    CRAG_MIN_SCORE,
+    DATA_DIR,
+    LLM_BASE_URL,
+    LLM_MAX_RETRIES,
+    LLM_MODEL,
+    LLM_TIMEOUT,
+    MAX_HISTORY_MESSAGES,
+    NOTES_TOP_K,
+    RECURSION_LIMIT,
+)
+from core.knowledge_base import search_notes
+from tools import build_toolsets
+
+# ==================== 【块 1】可观测日志配置（写入文件，不刷屏终端） ====================
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    filename=str(DATA_DIR / "agent.log"),
+    encoding="utf-8",
+)
+# 把第三方库的啰嗦日志压到 ERROR 级别，只在真报错时记录
+for noisy in ("httpx", "httpcore", "sentence_transformers", "transformers", "chromadb"):
+    logging.getLogger(noisy).setLevel(logging.ERROR)
+
+logger = logging.getLogger("rag_agent")
+
+
+# ==================== 【块 2】自定义图状态（State） ====================
+class AgentState(MessagesState):
+    """
+    继承 MessagesState（自带 messages 列表和自动追加规则），
+    额外增加 user_id（后端注入防越权）与 summary（早期对话滚动摘要）。
+    """
+    user_id: str
+    summary: str
+    crag_retries: int
+    crag_note: str
+
+
+# ==================== 【块 3】配置大模型、按领域组装工具集与动态绑定 ====================
+def _build_base_llm():
+    api_key = os.environ.get("DEEPSEEK_API_KEY")
+    if not api_key:
+        raise RuntimeError("未检测到环境变量 DEEPSEEK_API_KEY，请先配置后再运行。")
+    return ChatOpenAI(
+        model=LLM_MODEL,
+        base_url=LLM_BASE_URL,
+        api_key=api_key,
+        timeout=LLM_TIMEOUT,
+        max_retries=LLM_MAX_RETRIES,
+    )
+
+
+base_llm = _build_base_llm()
+# ToolNode 依然保留全量 TOOLS，只在给模型看的工具说明书层面按开关动态裁剪
+CORE_TOOLS, WEB_TOOLS, TOOLS = build_toolsets(base_llm)
+llm_core = base_llm.bind_tools(CORE_TOOLS)
+llm_web = base_llm.bind_tools(TOOLS)
+
+PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "system_v2.txt"
+BASE_SYSTEM_PROMPT = PROMPT_PATH.read_text(encoding="utf-8").strip()
+
+
+def compress_context(state: AgentState) -> dict:
+    """
+    上下文压缩节点：历史消息总字数超阈值时，保留最近 4 轮完整原文，
+    把更早的对话合并进 summary 并归档到磁盘（失败安全：出错时原样保留不丢消息）。
+    """
+    messages = state["messages"]
+    if not needs_compression(messages):
+        return {}
+
+    archive_dir = DATA_DIR / "users" / webswitch._safe_user_id(state["user_id"]) / "archive"
+    try:
+        remove_ids, new_summary, compressed = compress_messages(
+            llm=base_llm,
+            messages=messages,
+            prev_summary=state.get("summary", ""),
+            archive_dir=archive_dir,
+        )
+    except Exception as exc:
+        logger.warning("context_compression_failed user=%s err=%s", state["user_id"], exc)
+        return {}
+
+    if not compressed:
+        return {}
+
+    logger.info("context_compressed user=%s removed=%d", state["user_id"], len(remove_ids))
+    return {
+        "summary": new_summary,
+        "messages": [RemoveMessage(id=mid) for mid in remove_ids],
+    }
+
+
+def call_model(state: AgentState) -> dict:
+    """模型节点：静动分离拼装系统提示词 + 按联网开关动态选工具集 + 折叠旧轮次工具输出。"""
+    web_enabled = webswitch.is_on(state["user_id"])
+    runtime_blocks = [
+        f"<web_access_status>\n{webswitch.rules(state['user_id'])}\n</web_access_status>"
+    ]
+    if summary := state.get("summary", ""):
+        runtime_blocks.append(f"<conversation_summary>\n{summary}\n</conversation_summary>")
+    if crag_note := state.get("crag_note", ""):
+        runtime_blocks.append(f"<retrieval_feedback>\n{crag_note}\n</retrieval_feedback>")
+
+    runtime_xml = "<runtime_context>\n" + "\n\n".join(runtime_blocks) + "\n</runtime_context>"
+    system_msg = SystemMessage(content=f"{BASE_SYSTEM_PROMPT}\n\n{runtime_xml}")
+
+    recent_messages = state["messages"][-MAX_HISTORY_MESSAGES:]
+    visible_messages, saved_chars = mask_old_tool_messages(recent_messages)
+    prompt_messages = [system_msg, *visible_messages]
+
+    active_llm = llm_web if web_enabled else llm_core
+    t0 = time.perf_counter()
+    reply = active_llm.invoke(prompt_messages)
+    cost_ms = (time.perf_counter() - t0) * 1000
+    logger.info(
+        "model_called user=%s web=%s masked_chars=%d cost_ms=%.1f",
+        state["user_id"],
+        web_enabled,
+        saved_chars,
+        cost_ms,
+    )
+
+    return {"messages": [reply]}
+
+
+def route_after_tools(state: AgentState) -> str:
+    """CRAG 裁判：直接读取工具结构化 artifact 元数据，低分或空命中且未重试过则路由去改写重搜。"""
+    if state.get("crag_retries", 0) >= CRAG_MAX_RETRIES:
+        return "model"
+
+    for msg in reversed(state["messages"]):
+        if getattr(msg, "type", "") != "tool":
+            break
+        if getattr(msg, "name", "") == "search_obsidian_notes":
+            artifact = getattr(msg, "artifact", None)
+            if isinstance(artifact, dict):
+                if artifact.get("short_circuited"):
+                    return "model"
+                max_rerank = artifact.get("max_rerank_score")
+                if max_rerank is not None:
+                    if max_rerank < CRAG_MIN_SCORE:
+                        return "rewrite"
+                elif artifact.get("hit_count", 0) == 0 or (
+                    artifact.get("max_rrf_score") is not None and artifact["max_rrf_score"] < 0.015
+                ):
+                    return "rewrite"
+    return "model"
+
+
+def rewrite_and_rescan(state: AgentState) -> dict:
+    """CRAG 纠错节点：把口语提问改写成更精准的中英文技术关键词，并补搜一次。"""
+    last_user = next(
+        (m.content for m in reversed(state["messages"]) if getattr(m, "type", "") == "human"),
+        "",
+    )
+    rewrite_prompt = (
+        f"用户提问：{last_user}\n"
+        "刚才的笔记库检索精排得分偏低。请提取或改写为 2~4 个更精准的中英文技术关键词（只输出关键词，空格隔开）："
+    )
+    new_query = str(base_llm.invoke([HumanMessage(content=rewrite_prompt)]).content).strip()
+    logger.info("crag_rewrite original=%r -> new_query=%r", last_user, new_query)
+
+    hits = search_notes(query=new_query, top_k=NOTES_TOP_K)
+    if not hits:
+        return {"crag_retries": state.get("crag_retries", 0) + 1}
+
+    extra = "\n\n---\n\n".join(
+        f"[补充{i}] 出处：{h['title']} · {h['section']}\n{h['content']}"
+        for i, h in enumerate(hits, start=1)
+    )
+    return {
+        "crag_retries": state.get("crag_retries", 0) + 1,
+        "crag_note": f"【CRAG 自动改写补充检索（改写词：{new_query}）】\n{extra}",
+    }
+
+
+# ==================== 【块 5】拼装 LangGraph 状态图（START -> compress -> model <-> tools -> rewrite） ====================
+graph = StateGraph(AgentState)
+graph.add_node("compress", compress_context)
+graph.add_node("model", call_model)
+# handle_tool_errors=True：工具抛异常时把错误包装成 ToolMessage 喂回模型，不让整条请求崩掉
+graph.add_node("tools", ToolNode(TOOLS, handle_tool_errors=True))
+graph.add_node("rewrite", rewrite_and_rescan)
+
+graph.add_edge(START, "compress")
+graph.add_edge("compress", "model")
+graph.add_conditional_edges("model", tools_condition)  # 模型要调工具 -> tools；否则 -> END
+graph.add_conditional_edges("tools", route_after_tools, {"rewrite": "rewrite", "model": "model"})
+graph.add_edge("rewrite", "model")
+
+# 短期对话存档器（练习用 InMemorySaver，上线可换成 SqliteSaver / PostgresSaver）
+DATA_DIR.mkdir(parents=True,exist_ok=True)
+_CHECKPOINT_CONN=sqlite3.connect(
+    str(DATA_DIR / "checkpoints.db"),
+    check_same_thread=False,
+)
+checkpointer = SqliteSaver(_CHECKPOINT_CONN)
+app=graph.compile(checkpointer=checkpointer)
+
+# ==================== 【块 6】并发锁 + 生产级对外统一入口 ====================
+class _ThreadLock:
+    """可被 WeakValueDictionary 自动回收的线程锁轻量包装（原生 _thread.lock 不支持弱引用）。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def __enter__(self):
+        return self._lock.__enter__()
+
+    def __exit__(self, *args):
+        return self._lock.__exit__(*args)
+
+
+_THREAD_LOCKS: weakref.WeakValueDictionary[str, _ThreadLock] = weakref.WeakValueDictionary()
+_LOCKS_GUARD = threading.Lock()
+
+
+def get_thread_lock(thread_id: str) -> _ThreadLock:
+    """为每个 thread_id 分配专属锁，保证“同用户排队、不同用户并行”，空闲后自动释放内存。"""
+    with _LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(thread_id)
+        if lock is None:
+            lock = _ThreadLock()
+            _THREAD_LOCKS[thread_id] = lock
+        return lock
+
+
+def chat_turn(user_id: str, thread_id: str, user_input: str | Command) -> dict:
+    """
+    对外统一调用入口：
+    - user_id 只能由后端/调用方传入，不信任模型
+    - user_input 可以是普通字符串，也可以是 interrupt 恢复指令 Command(resume=...)
+    - 加上并发锁与 recursion_limit 上限
+    """
+    config = {
+        "configurable": {"thread_id": thread_id},
+        "recursion_limit": RECURSION_LIMIT,
+    }
+    payload = (
+        user_input
+        if isinstance(user_input, Command)
+        else {
+            "messages": [("user", user_input)],
+            "user_id": user_id,
+            "crag_retries": 0,
+            "crag_note": "",
+        }
+    )
+
+    lock = get_thread_lock(thread_id)
+    with lock:
+        return app.invoke(payload, config=config)
+
+
+def chat_turn_stream(user_id:str,thread_id:str,user_input:str|Command):
+    """流式对外入口（生成器函数）：一边执行图，一边通过yield往外吐事件字典：
+    -{"type":"tool","name":工具名} ->模型决定调用某个工具（给终端显示进度）
+    -{"type":"token","content":文本块} ->model节点突出的正文片段（打印机效果）
+    -{"type":"interrupt","info":字典} ->触发高危操作审批暂停"""
+    config={
+        "configurable":{"thread_id":thread_id},
+        "recursion_limit":RECURSION_LIMIT,
+    }
+    payload=(
+        user_input
+        if isinstance(user_input,Command)
+        else{
+            "messages":[("user",user_input)],
+            "user_id":user_id,
+            "crag_retries":0,
+            "crag_note":"",
+        }
+    )
+
+    lock=get_thread_lock(thread_id)
+    with lock:
+        for mode,data in app.stream(
+            payload,
+            config=config,
+            stream_mode=["updates","messages"],
+        ):
+            # 1) 逐字输出，只取model节点的正文，过滤掉compress和tools的输出
+            if mode=="messages":
+                chunk,meta=data
+                if meta.get("langgraph_node")=="model" and chunk.content:
+                    yield{"type":"token","content":chunk.content}
+            # 2) 节点更新，观察即将调用的tool或是否触发interrupt
+            elif mode=="updates":
+                if "__interrupt__" in data:
+                    yield{"type":"interrupt","info":data["__interrupt__"][0].value}
+                elif "rewrite" in data:
+                    yield{"type":"tool","name":"CRAG自动改写重搜"}
+                elif "model"in data:
+                    last_msg=data["model"]["messages"][-1]
+                    for tc in getattr(last_msg,"tool_calls",None) or []:
+                        yield{"type":"tool","name":tc["name"]}
+            
