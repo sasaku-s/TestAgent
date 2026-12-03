@@ -18,9 +18,10 @@ import time
 import weakref
 from pathlib import Path
 
-from langchain_core.messages import HumanMessage, RemoveMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.errors import GraphRecursionError
 from langgraph.graph import MessagesState, START, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.types import Command
@@ -290,7 +291,15 @@ def chat_turn(user_id: str, thread_id: str, user_input: str | Command) -> dict:
 
     lock = get_thread_lock(thread_id)
     with lock:
-        return app.invoke(payload, config=config)
+        try:
+            return app.invoke(payload, config=config)
+        except GraphRecursionError:
+            logger.warning("recursion_limit_reached user=%s thread=%s limit=%s", user_id, thread_id, RECURSION_LIMIT)
+            return {
+                "messages": [
+                    AIMessage(content="已达到单轮最大推理步数上限，请缩小问题范围或补充具体表名/筛选条件后重试。")
+                ]
+            }
 
 
 def chat_turn_stream(user_id:str,thread_id:str,user_input:str|Command):
@@ -315,24 +324,31 @@ def chat_turn_stream(user_id:str,thread_id:str,user_input:str|Command):
 
     lock=get_thread_lock(thread_id)
     with lock:
-        for mode,data in app.stream(
-            payload,
-            config=config,
-            stream_mode=["updates","messages"],
-        ):
-            # 1) 逐字输出，只取model节点的正文，过滤掉compress和tools的输出
-            if mode=="messages":
-                chunk,meta=data
-                if meta.get("langgraph_node")=="model" and chunk.content:
-                    yield{"type":"token","content":chunk.content}
-            # 2) 节点更新，观察即将调用的tool或是否触发interrupt
-            elif mode=="updates":
-                if "__interrupt__" in data:
-                    yield{"type":"interrupt","info":data["__interrupt__"][0].value}
-                elif "rewrite" in data:
-                    yield{"type":"tool","name":"CRAG自动改写重搜"}
-                elif "model"in data:
-                    last_msg=data["model"]["messages"][-1]
-                    for tc in getattr(last_msg,"tool_calls",None) or []:
-                        yield{"type":"tool","name":tc["name"]}
+        try:
+            for mode,data in app.stream(
+                payload,
+                config=config,
+                stream_mode=["updates","messages"],
+            ):
+                # 1) 逐字输出，只取model节点的正文，过滤掉compress和tools的输出
+                if mode=="messages":
+                    chunk,meta=data
+                    if meta.get("langgraph_node")=="model" and chunk.content:
+                        yield{"type":"token","content":chunk.content}
+                # 2) 节点更新，观察即将调用的tool或是否触发interrupt
+                elif mode=="updates":
+                    if "__interrupt__" in data:
+                        yield{"type":"interrupt","info":data["__interrupt__"][0].value}
+                    elif "rewrite" in data:
+                        yield{"type":"tool","name":"CRAG自动改写重搜"}
+                    elif "model"in data:
+                        last_msg=data["model"]["messages"][-1]
+                        for tc in getattr(last_msg,"tool_calls",None) or []:
+                            yield{"type":"tool","name":tc["name"]}
+        except GraphRecursionError:
+            logger.warning("recursion_limit_reached user=%s thread=%s limit=%s", user_id, thread_id, RECURSION_LIMIT)
+            yield{
+                "type":"token",
+                "content":"\n\n（已达到单轮最大推理步数上限，请缩小问题范围或补充具体表名/筛选条件后重试。）",
+            }
             

@@ -34,7 +34,19 @@ def list_data_tables(source: str = "all", keyword: str = "") -> str:
         return f"列出数据表失败：{exc}"
 
     if not tables:
-        return "当前没有匹配的结构化数据表。"
+        if keyword and keyword.strip():
+            try:
+                all_tables = get_data_manager().list_tables(source=source, keyword="")
+            except Exception:
+                all_tables = []
+            if all_tables:
+                names_str = "、".join(f"`{t['table_name']}`" for t in all_tables[:20])
+                suffix = f" 等共 {len(all_tables)} 张" if len(all_tables) > 20 else f" 共 {len(all_tables)} 张"
+                return (
+                    f"未找到包含关键词 `{keyword.strip()}` 的数据表（该表可能不存在或未开放访问权限）。"
+                    f"当前可用数据表{suffix}：{names_str}。请勿重复换关键词试探。"
+                )
+        return "当前没有可用的结构化数据表。"
 
     lines = []
     for item in tables:

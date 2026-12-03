@@ -197,7 +197,7 @@ LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.deepseek.com").strip(
 LLM_TIMEOUT = 30.0           # 单次请求超时 30 秒，防止外部接口卡死
 LLM_MAX_RETRIES = 2          # 遇到网络抖动自动重试 2 次
 MAX_HISTORY_MESSAGES = 20    # 每次发给模型最多保留最近 20 条消息，防止爆 Token
-RECURSION_LIMIT = 10         # LangGraph 单轮最多走 10 步，防止模型死循环调工具
+RECURSION_LIMIT = int(os.environ.get("RECURSION_LIMIT", "24"))  # LangGraph 单轮步数上限，防死循环同时兼容多表 JOIN
 
 # ==================== 【块 6】上下文滚动摘要与 Observation Masking ====================
 COMPRESS_TRIGGER_CHARS = 12000  # 历史总字数超过该阈值时触发摘要压缩

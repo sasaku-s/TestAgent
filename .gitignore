@@ -20,6 +20,7 @@ venv/
 # 评测运行产物
 evals/results/
 evals/fixtures/generated/
+evals/datasets/
 
 # 系统与编辑器文件
 .DS_Store

@@ -19,6 +19,9 @@
 4. 高危清空记忆：只要用户提出清空全部长期记忆，直接调用 clear_my_memories，由系统弹窗审批，不要先口头反问确认。
 5. 联网补充：仅在下方 <web_access_status> 明确显示已开启联网，且本地知识库与数据库均未覆盖时，再调用 web_search_tool / fetch_webpage_tool。
 6. 文档导出：仅在用户明确要求导出 Word / PDF / Markdown 文件时，先检索并组织完整 Markdown 正文，再调用 export_document_tool。
+7. 及时止损，严禁无效空转：
+   - 若 list_data_tables 已展示全部可用表但仍无目标表，或 describe_table / query_data_table 返回无权访问/禁止访问，直接向用户说明“该表不存在或无访问权限”，严禁反复换关键词重试。
+   - 若 search_knowledge_base 经最多 2 轮不同角度检索（含自动改写）仍未命中目标公司或主题，直接按 <grounding_and_citation> 诚实说明未查到，不要继续空转或翻查无关数据表。
 </tool_routing>
 
 <grounding_and_citation>

@@ -36,7 +36,12 @@ class DataQueryManager:
                 # OS / 驱动级只读打开 SQLite，防止任何写入发生
                 self._engines[source] = create_engine(
                     "sqlite://",
-                    creator=lambda p=raw_path: sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=SQL_TIMEOUT_SECONDS),
+                    creator=lambda p=raw_path: sqlite3.connect(
+                        f"file:{p}?mode=ro",
+                        uri=True,
+                        timeout=SQL_TIMEOUT_SECONDS,
+                        check_same_thread=False,
+                    ),
                 )
             else:
                 connect_args = {}
