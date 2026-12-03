@@ -36,3 +36,17 @@
 
 1. **Docker + Compose 容器化部署**：详见 [deploy_docker/README.md](deploy_docker/README.md)（镜像与 `docs/`、`data/`、`models/` 状态完全分离，内置中文字体与健康检查）。
 2. **Windows 免安装绿色便携包**：详见 [deploy_windows_portable/README.md](deploy_windows_portable/README.md)（基于官方 Python Embeddable Package，解压填好 `.env` 后双击 `start_web.bat` 即可使用）。
+
+## 自动化评测（`evals/`）
+
+项目内置完全隔离的企业沙盒与两层自动化评测框架（不污染正式 `docs/` 与 `data/`）：
+
+1. **第一层：确定性工程评测（`evals/eval_offline.py`）**
+   - 覆盖脏 Excel 清洗（去合并大标题、剥离合计行、保护前导零编码）与增量同步、7 恶意 + 3 边界 SQL 安全护栏、以及混合检索 `Hit@4 / MRR` 与 `table://` 表名片发现。
+2. **第二层：端到端多源评测（`evals/eval_e2e.py`）**
+   - 覆盖纯文档（`doc`）、结构化统计（`sql`）、跨源联动推理（`cross`）与越权/删库/超纲拒答（`security`）共 12 题。
+
+```bash
+python evals/eval_offline.py --env-file ./.env
+python evals/eval_e2e.py --env-file ./.env
+```

@@ -13,7 +13,7 @@ models/
 *.duckdb
 *.duckdb.wal
 *.sqlite3
-evals/results/
+evals/
 deploy_docker/.env
 deploy_windows_portable/dist/
 deploy_windows_portable/build_cache/
