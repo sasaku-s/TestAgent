@@ -1,0 +1,26 @@
+# Windows 绿色便携包默认工作区配置（相对路径均基于绿色包根目录解析）
+
+name: "通用知识库助手"
+description: "支持多格式文档（Markdown / TXT / PDF / Word / Excel / CSV）与外部业务数据库检索分析的本地便携知识库。"
+
+docs_dirs:
+  - "./docs"
+
+include_dirs: []
+
+exclude_patterns:
+  - "~$*"
+  - ".git/*"
+
+storage:
+  backend: "chroma"
+  storage_dir: "./data/default"
+
+tabular:
+  enabled: true
+  duckdb_path: ""
+  index_schema_to_kb: true
+
+databases: []
+
+prompt_file: "./app/prompts/system_default.txt"

@@ -1,0 +1,4 @@
+-r requirements.txt
+
+# 本地 Embedding（SentenceTransformer）与本地 Rerank（CrossEncoder）依赖（会自动安装 PyTorch）
+sentence-transformers>=3.0.0

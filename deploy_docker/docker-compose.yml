@@ -1,0 +1,23 @@
+services:
+  test-agent:
+    build:
+      context: ..
+      dockerfile: deploy_docker/Dockerfile
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+        INSTALL_LOCAL_MODELS: ${INSTALL_LOCAL_MODELS:-false}
+        INSTALL_DB_DRIVERS: ${INSTALL_DB_DRIVERS:-false}
+    container_name: test-agent
+    env_file:
+      - .env
+    environment:
+      WORKSPACE_CONFIG: /app/workspace.yaml
+      MODEL_CACHE_DIR: /app/models
+    ports:
+      - "${WEB_PORT:-8501}:8501"
+    volumes:
+      - ../docs:/app/docs
+      - ../data:/app/data
+      - ./workspace.docker.yaml:/app/workspace.yaml:ro
+      - ../models:/app/models
+    restart: unless-stopped

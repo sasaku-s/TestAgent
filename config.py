@@ -3,6 +3,7 @@
 支持 `.env` 自动加载 + `workspace.yaml` 多资料库隔离 + 环境变量覆盖（优先级：环境变量 > .env > workspace.yaml > 默认值）。
 """
 
+import importlib.util
 import os
 import re
 from pathlib import Path
@@ -12,8 +13,37 @@ from dotenv import load_dotenv
 
 # ==================== 【块 1】加载 .env 与 workspace.yaml ====================
 PROJECT_DIR = Path(__file__).resolve().parent
-# override=False：保证外部传入的环境变量（如 Docker / CLI）优先级高于 .env
-load_dotenv(PROJECT_DIR / ".env", override=False)
+
+
+def _load_env_file() -> None:
+    """按 ENV_FILE -> PROJECT_DIR/.env -> CWD/.env 顺序加载，override=False 保证外部环境变量优先。"""
+    explicit_env = os.environ.get("ENV_FILE", "").strip()
+    if explicit_env:
+        env_path = Path(explicit_env).expanduser()
+        if not env_path.is_absolute():
+            env_path = (PROJECT_DIR / env_path).resolve()
+        if env_path.exists():
+            load_dotenv(env_path, override=False)
+        return
+
+    for candidate in (PROJECT_DIR / ".env", Path.cwd() / ".env"):
+        if candidate.exists():
+            load_dotenv(candidate, override=False)
+            return
+
+
+def _sanitize_socks_proxy_env() -> None:
+    """若系统注入了 socks 代理但当前环境未安装 socksio，自动清理以避免 httpx 启动报错。"""
+    if importlib.util.find_spec("socksio") is not None:
+        return
+    for key in ("ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        val = os.environ.get(key, "").strip().lower()
+        if val.startswith("socks"):
+            os.environ.pop(key, None)
+
+
+_load_env_file()
+_sanitize_socks_proxy_env()
 
 
 def _resolve_path(raw: str | Path, base: Path) -> Path:

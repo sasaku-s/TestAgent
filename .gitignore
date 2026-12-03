@@ -26,5 +26,13 @@ Thumbs.db
 .vscode/
 .idea/
 
-# 本地启动脚本
+# 本地启动脚本（放行绿色包模板脚本）
 *.bat
+!deploy_windows_portable/**/*.bat
+!deploy_windows_portable/*.bat
+
+# 打包产物与容器私有配置
+deploy_docker/.env
+deploy_windows_portable/dist/
+deploy_windows_portable/build_cache/
+*.zip
