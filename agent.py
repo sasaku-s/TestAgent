@@ -10,12 +10,14 @@
 5. 生产入口 chat_turn_stream：per-thread 并发锁 + recursion_limit 防死循环 + Command 审批恢复
 """
 
+import atexit
 import logging
 import os
 import sqlite3
 import threading
 import time
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
@@ -27,8 +29,19 @@ from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.types import Command
 
 from core import webswitch
-from core.compression import compress_messages, mask_old_tool_messages, needs_compression
+from core.compression import (
+    archive_messages,
+    compress_messages,
+    history_chars,
+    mask_old_tool_messages,
+    needs_compression,
+    split_point,
+    summarize_with_llm,
+)
 from config import (
+    COMPRESS_ASYNC_ENABLED,
+    COMPRESS_HARD_SYNC_CHARS,
+    COMPRESS_TRIGGER_CHARS,
     CRAG_MAX_RETRIES,
     CRAG_MIN_SCORE,
     DATA_DIR,
@@ -131,15 +144,12 @@ BASE_SYSTEM_PROMPT = (
 )
 
 
-def compress_context(state: AgentState) -> dict:
+def _run_sync_compression(state: AgentState) -> dict:
     """
-    上下文压缩节点：历史消息总字数超阈值时，保留最近 4 轮完整原文，
-    把更早的对话合并进 summary 并归档到磁盘（失败安全：出错时原样保留不丢消息）。
+    同步压缩公共实现（失败安全：出错时原样保留不丢消息）。
+    保留最近 COMPRESS_KEEP_TURNS 轮完整原文，把更早的对话合并进 summary 并归档到磁盘。
     """
     messages = state["messages"]
-    if not needs_compression(messages):
-        return {}
-
     archive_dir = DATA_DIR / "users" / webswitch._safe_user_id(state["user_id"]) / "archive"
     t0 = time.perf_counter()
     try:
@@ -175,6 +185,32 @@ def compress_context(state: AgentState) -> dict:
         "summary": new_summary,
         "messages": [RemoveMessage(id=mid) for mid in remove_ids],
     }
+
+
+def compress_context(state: AgentState) -> dict:
+    """
+    上下文压缩节点：
+    - COMPRESS_ASYNC_ENABLED=False：维持原图内同步压缩（常规阈值 COMPRESS_TRIGGER_CHARS）
+    - COMPRESS_ASYNC_ENABLED=True：常规压缩已后置到回合结束后台执行，本节点仅在
+      历史总字数超过 COMPRESS_HARD_SYNC_CHARS 硬上限时同步兜底熔断，防止上下文无限膨胀
+    """
+    messages = state["messages"]
+
+    if not COMPRESS_ASYNC_ENABLED:
+        if not needs_compression(messages):
+            return {}
+        return _run_sync_compression(state)
+
+    if not needs_compression(messages, trigger=COMPRESS_HARD_SYNC_CHARS):
+        return {}
+
+    logger.warning(
+        "context_hard_limit_fallback user=%s chars=%d hard_limit=%d（后台压缩未及时消化，图内同步熔断）",
+        state["user_id"],
+        history_chars(messages),
+        COMPRESS_HARD_SYNC_CHARS,
+    )
+    return _run_sync_compression(state)
 
 
 def _extract_cache_metrics(reply) -> tuple[int, int]:
@@ -402,7 +438,11 @@ DATA_DIR.mkdir(parents=True,exist_ok=True)
 _CHECKPOINT_CONN=sqlite3.connect(
     str(DATA_DIR / "checkpoints.db"),
     check_same_thread=False,
+    timeout=30.0,
 )
+# WAL + busy_timeout：后台压缩线程更新 state 与前台会话并发读写 SQLite 时不互相锁死
+_CHECKPOINT_CONN.execute("PRAGMA journal_mode=WAL;")
+_CHECKPOINT_CONN.execute("PRAGMA busy_timeout=5000;")
 checkpointer = SqliteSaver(_CHECKPOINT_CONN)
 app=graph.compile(checkpointer=checkpointer)
 
@@ -434,6 +474,229 @@ def get_thread_lock(thread_id: str) -> _ThreadLock:
         return lock
 
 
+# ==================== 【块 6.5】两阶段乐观快照压缩（方案B：摘要异步后置） ====================
+# 阶段0（回合结束、thread 锁内）：取 checkpoint 快照，构建待压缩旧前缀与 base_summary
+# 阶段1（锁外）：调用 fast_llm 生成新摘要，不阻塞任何前台会话
+# 阶段2（thread 锁内）：CAS 校验挂起态 / summary 未漂移 / 头部消息 id 未变 / 尾消息守卫，
+#   严格按「先归档原文，后 update_state」顺序提交，失败则放弃，绝不丢原文
+_COMPRESSION_POOL: ThreadPoolExecutor | None = None  # 懒加载，导入期零池实例
+_POOL_GUARD = threading.Lock()
+_INFLIGHT_GUARD = threading.Condition()
+_INFLIGHT_COMPRESSIONS: set[str] = set()
+
+
+def _get_compression_pool() -> ThreadPoolExecutor:
+    """锁保护懒加载后台压缩池；shutdown 后引用置 None，下次调用自动重建。"""
+    global _COMPRESSION_POOL
+    with _POOL_GUARD:
+        if _COMPRESSION_POOL is None:
+            _COMPRESSION_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ctx-compress")
+        return _COMPRESSION_POOL
+
+
+def shutdown_compression_pool(wait: bool = True, timeout: float | None = 30.0) -> None:
+    """排空在途压缩后关闭线程池并把全局引用置 None；测试与进程退出收尾共用。"""
+    try:
+        wait_for_compressions(timeout=timeout)
+    finally:
+        global _COMPRESSION_POOL
+        with _POOL_GUARD:
+            pool = _COMPRESSION_POOL
+            _COMPRESSION_POOL = None
+        if pool is not None:
+            pool.shutdown(wait=wait, cancel_futures=False)
+
+
+def _try_acquire_inflight(thread_id: str) -> bool:
+    """同 thread_id 同时只允许 1 个在途后台压缩，防止堆积与互相覆盖。"""
+    with _INFLIGHT_GUARD:
+        if thread_id in _INFLIGHT_COMPRESSIONS:
+            return False
+        _INFLIGHT_COMPRESSIONS.add(thread_id)
+        return True
+
+
+def _release_inflight(thread_id: str) -> None:
+    with _INFLIGHT_GUARD:
+        _INFLIGHT_COMPRESSIONS.discard(thread_id)
+        _INFLIGHT_GUARD.notify_all()
+
+
+def wait_for_compressions(timeout: float | None = None) -> bool:
+    """排空在途后台压缩；返回 True 表示已全部结束。供测试与进程退出收尾使用。"""
+    with _INFLIGHT_GUARD:
+        return _INFLIGHT_GUARD.wait_for(lambda: not _INFLIGHT_COMPRESSIONS, timeout=timeout)
+
+
+def _is_suspended(snap) -> bool:
+    """双重拦截判据：next 非空（挂起续跑）或任一 task 携带 interrupt（审批态）均视为暂停。"""
+    if bool(snap.next):
+        return True
+    return any(getattr(task, "interrupts", None) for task in (snap.tasks or ()))
+
+
+def _maybe_submit_async_compression(user_id: str, thread_id: str) -> None:
+    """阶段0：正常结束的回合（thread 锁内）检查是否需要后台压缩，需则投递任务。"""
+    if not COMPRESS_ASYNC_ENABLED:
+        return
+    config = {"configurable": {"thread_id": thread_id}}
+    try:
+        latest = app.get_state(config)
+        if _is_suspended(latest):
+            logger.info(
+                "async_compression_skipped_suspended user=%s thread=%s next=%s",
+                user_id, thread_id, tuple(latest.next),
+            )
+            return
+
+        messages = list(latest.values.get("messages", []))
+        # 常规阈值：后台消化；超硬上限的场景由 compress 节点同步熔断兜底
+        if not needs_compression(messages, trigger=COMPRESS_TRIGGER_CHARS):
+            return
+
+        cut = split_point(messages)
+        old_msgs = messages[:cut]
+        snapshot_ids = [getattr(m, "id", None) for m in old_msgs]
+        if not old_msgs or any(mid is None or mid == "" for mid in snapshot_ids):
+            logger.warning(
+                "async_compression_skipped_unsplittable user=%s thread=%s msgs=%d",
+                user_id, thread_id, len(messages),
+            )
+            return
+
+        base_summary = str(latest.values.get("summary", "") or "")
+        if not _try_acquire_inflight(thread_id):
+            logger.info("async_compression_skipped_inflight user=%s thread=%s", user_id, thread_id)
+            return
+
+        archive_dir = DATA_DIR / "users" / webswitch._safe_user_id(user_id) / "archive"
+    except Exception as exc:
+        logger.warning("async_compression_snapshot_failed user=%s thread=%s err=%s", user_id, thread_id, exc)
+        return
+
+    try:
+        _get_compression_pool().submit(
+            _async_compression_job,
+            user_id, thread_id, old_msgs, base_summary, snapshot_ids, archive_dir,
+        )
+        logger.info(
+            "async_compression_submitted user=%s thread=%s old_msgs=%d model=%s",
+            user_id, thread_id, len(old_msgs), FAST_LLM_MODEL,
+        )
+    except RuntimeError:
+        # 解释器关停中，线程池已拒绝新任务：放弃并释放槽位，消息原样保留
+        _release_inflight(thread_id)
+
+
+def _async_compression_job(
+    user_id: str,
+    thread_id: str,
+    old_msgs: list,
+    base_summary: str,
+    snapshot_ids: list,
+    archive_dir: Path,
+) -> None:
+    """阶段1（锁外摘要）+ 阶段2（锁内 CAS 提交）；任何失败均保持原 checkpoint 不动。"""
+    try:
+        try:
+            t0 = time.perf_counter()
+            new_summary = summarize_with_llm(fast_llm, old_msgs, base_summary)
+        except Exception as exc:
+            logger.warning(
+                "async_compression_llm_failed user=%s thread=%s model=%s err=%s",
+                user_id, thread_id, FAST_LLM_MODEL, exc,
+            )
+            return
+
+        if not new_summary:
+            logger.warning("async_compression_empty_summary user=%s thread=%s", user_id, thread_id)
+            return
+
+        cost_ms = (time.perf_counter() - t0) * 1000
+
+        with get_thread_lock(thread_id):
+            config = {"configurable": {"thread_id": thread_id}}
+            latest = app.get_state(config)
+            if _is_suspended(latest):
+                logger.info(
+                    "async_compression_aborted_suspended user=%s thread=%s next=%s",
+                    user_id, thread_id, tuple(latest.next),
+                )
+                return
+
+            latest_values = latest.values or {}
+            if str(latest_values.get("summary", "") or "") != base_summary:
+                logger.info(
+                    "async_compression_aborted_summary_drift user=%s thread=%s", user_id, thread_id
+                )
+                return
+
+            latest_messages = list(latest_values.get("messages", []))
+            if len(latest_messages) < len(snapshot_ids):
+                logger.info(
+                    "async_compression_aborted_shrunk user=%s thread=%s", user_id, thread_id
+                )
+                return
+            current_ids = [getattr(m, "id", None) for m in latest_messages[: len(snapshot_ids)]]
+            if current_ids != snapshot_ids:
+                logger.info(
+                    "async_compression_aborted_cas_mismatch user=%s thread=%s", user_id, thread_id
+                )
+                return
+
+            # 尾消息守卫：as_node="model" 保持 next == () 的前提是尾消息为
+            # 无 tool_calls 的 AIMessage（tools_condition 才会路由 END）。
+            # 异常/手工灌入状态下提交会把 next 误路由到 'tools'，必须放弃。
+            tail = latest_messages[-1] if latest_messages else None
+            if (
+                tail is None
+                or not isinstance(tail, AIMessage)
+                or getattr(tail, "tool_calls", None)
+            ):
+                logger.warning(
+                    "async_compression_aborted_tail_guard user=%s thread=%s tail_type=%s",
+                    user_id, thread_id, type(tail).__name__ if tail is not None else "None",
+                )
+                return
+
+            # 严格顺序：先归档原文到磁盘，成功后再提交 update_state（先后不可颠倒）
+            try:
+                archive_messages(old_msgs, archive_dir)
+            except OSError as exc:
+                logger.warning(
+                    "async_compression_archive_failed user=%s thread=%s err=%s", user_id, thread_id, exc
+                )
+                return
+
+            app.update_state(
+                config,
+                values={
+                    "summary": new_summary,
+                    "messages": [RemoveMessage(id=mid) for mid in snapshot_ids],
+                },
+                as_node="model",  # 底座实验验证：经 tools_condition 路由 END，保持 next == ()
+            )
+            logger.info(
+                "async_compression_committed user=%s thread=%s removed=%d cost_ms=%.1f",
+                user_id, thread_id, len(snapshot_ids), cost_ms,
+            )
+    except Exception as exc:
+        logger.warning("async_compression_job_failed user=%s thread=%s err=%s", user_id, thread_id, exc)
+    finally:
+        _release_inflight(thread_id)
+
+
+def _atexit_shutdown_compression_pool() -> None:
+    """进程退出前排空在途压缩，确保归档 / 写库先行完成，不留野线程、不在连接关闭后写库。"""
+    shutdown_compression_pool(wait=True, timeout=30.0)
+
+
+# importlib.reload 会重复执行本模块：用 atexit 模块属性做跨重载的注册去重
+if not getattr(atexit, "_rag_compression_hook_registered", False):
+    atexit._rag_compression_hook_registered = True
+    atexit.register(_atexit_shutdown_compression_pool)
+
+
 def chat_turn(user_id: str, thread_id: str, user_input: str | Command) -> dict:
     """
     对外统一调用入口：
@@ -459,7 +722,7 @@ def chat_turn(user_id: str, thread_id: str, user_input: str | Command) -> dict:
     lock = get_thread_lock(thread_id)
     with lock:
         try:
-            return app.invoke(payload, config=config)
+            result = app.invoke(payload, config=config)
         except GraphRecursionError:
             logger.warning("recursion_limit_reached user=%s thread=%s limit=%s", user_id, thread_id, RECURSION_LIMIT)
             return {
@@ -467,6 +730,13 @@ def chat_turn(user_id: str, thread_id: str, user_input: str | Command) -> dict:
                     AIMessage(content="已达到单轮最大推理步数上限，请缩小问题范围或补充具体表名/筛选条件后重试。")
                 ]
             }
+        except BaseException:
+            # 中途抛异常（含调用方取消）：不投递后台压缩，保持 checkpoint 原状
+            raise
+        else:
+            # 正常跑完整个流且仍在 thread 锁内：阶段0 检查并投递后台压缩
+            _maybe_submit_async_compression(user_id, thread_id)
+            return result
 
 
 def chat_turn_stream(user_id:str,thread_id:str,user_input:str|Command):
@@ -512,6 +782,9 @@ def chat_turn_stream(user_id:str,thread_id:str,user_input:str|Command):
                         last_msg=data["model"]["messages"][-1]
                         for tc in getattr(last_msg,"tool_calls",None) or []:
                             yield{"type":"tool","name":tc["name"]}
+            # 流自然跑完（未被 break/close、未抛异常、未 recursion_limit）才投递后台压缩；
+            # 调用方中途断流会在 yield 处抛 GeneratorExit，越过了上一行，不会误触发
+            _maybe_submit_async_compression(user_id,thread_id)
         except GraphRecursionError:
             logger.warning("recursion_limit_reached user=%s thread=%s limit=%s", user_id, thread_id, RECURSION_LIMIT)
             yield{

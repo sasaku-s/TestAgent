@@ -233,6 +233,19 @@ COMPRESS_KEEP_TURNS = 4         # 压缩后保留最近 4 轮完整原文（按�
 SUMMARY_HARD_CAP = 2000         # 摘要正文硬上限，防止摘要自己越滚越大
 TOOL_MASK_MIN_CHARS = 300       # 超过该字数的旧轮次工具返回会被折叠为占位摘要
 
+# 上下文压缩异步后置（方案B）：true 时常规压缩在回合结束后台执行（问答零阻塞），
+# false 时完全退回原图内 12000 字同步压缩模式
+_env_compress_async = (os.environ.get("COMPRESS_ASYNC_ENABLED") or "").strip().lower()
+COMPRESS_ASYNC_ENABLED: bool = _env_compress_async not in {"0", "false", "no", "off"}
+# 异步模式下的图首硬上限同步熔断阈值：超过即放弃后台化、在图内同步兜底压缩，
+# 取值不允许低于常规触发阈值（空串 / 非法值回退默认 30000 下限）
+_env_hard_sync_chars = (os.environ.get("COMPRESS_HARD_SYNC_CHARS") or "").strip()
+try:
+    _COMPRESS_HARD_SYNC_CHARS_CFG = int(_env_hard_sync_chars)
+except ValueError:
+    _COMPRESS_HARD_SYNC_CHARS_CFG = 30000
+COMPRESS_HARD_SYNC_CHARS = max(_COMPRESS_HARD_SYNC_CHARS_CFG, COMPRESS_TRIGGER_CHARS)
+
 # ==================== 【块 7】结构化表格（DuckDB）与外部只读数据库 ====================
 _TABULAR_CFG = _WS_CFG.get("tabular") if isinstance(_WS_CFG.get("tabular"), dict) else {}
 
