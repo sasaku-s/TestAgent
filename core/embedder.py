@@ -7,8 +7,6 @@
 
 from functools import lru_cache
 
-import httpx
-
 from config import (
     EMBED_API_BASE,
     EMBED_API_KEY,
@@ -19,6 +17,7 @@ from config import (
     MODEL_CACHE_DIR,
     QUERY_INSTRUCTION,
 )
+from core.http_client import get_http_client
 
 
 # ==================== 【块 1】本地模型懒加载（按需导入 sentence_transformers） ====================
@@ -54,17 +53,17 @@ def _embed_via_api(texts: list[str]) -> list[list[float]]:
 
     vectors: list[list[float]] = []
     batch_size = 32
-    with httpx.Client(timeout=30.0) as client:
-        for i in range(0, len(texts), batch_size):
-            batch = texts[i : i + batch_size]
-            resp = client.post(
-                url,
-                headers=headers,
-                json={"model": EMBED_MODEL, "input": batch},
-            )
-            resp.raise_for_status()
-            data = sorted(resp.json()["data"], key=lambda item: item["index"])
-            vectors.extend(item["embedding"] for item in data)
+    client = get_http_client()
+    for i in range(0, len(texts), batch_size):
+        batch = texts[i : i + batch_size]
+        resp = client.post(
+            url,
+            headers=headers,
+            json={"model": EMBED_MODEL, "input": batch},
+        )
+        resp.raise_for_status()
+        data = sorted(resp.json()["data"], key=lambda item: item["index"])
+        vectors.extend(item["embedding"] for item in data)
     return vectors
 
 

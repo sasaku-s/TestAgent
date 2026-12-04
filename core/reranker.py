@@ -9,8 +9,6 @@
 import logging
 from functools import lru_cache
 
-import httpx
-
 from config import (
     LLM_API_KEY,
     MODEL_CACHE_DIR,
@@ -19,6 +17,7 @@ from config import (
     RERANK_MODEL,
     RERANK_PROVIDER,
 )
+from core.http_client import get_http_client
 
 logger = logging.getLogger("rag_agent")
 
@@ -60,7 +59,7 @@ def _rerank_via_api(query: str, candidates: list[dict], top_k: int) -> list[dict
         "documents": [item["content"] for item in candidates],
         "top_n": min(top_k, len(candidates)),
     }
-    resp = httpx.post(url, headers=headers, json=payload, timeout=30.0)
+    resp = get_http_client().post(url, headers=headers, json=payload)
     resp.raise_for_status()
     results = resp.json().get("results", [])
 

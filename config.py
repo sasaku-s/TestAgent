@@ -196,6 +196,19 @@ LLM_MODEL = os.environ.get("LLM_MODEL", "deepseek-chat").strip()
 LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.deepseek.com").strip()
 LLM_TIMEOUT = 30.0           # 单次请求超时 30 秒，防止外部接口卡死
 LLM_MAX_RETRIES = 2          # 遇到网络抖动自动重试 2 次
+LLM_STREAM_USAGE = (
+    os.environ.get("LLM_STREAM_USAGE", "true").strip().lower()
+    not in ("0", "false", "no", "off")
+)  # 流式请求是否携带 stream_options.include_usage；老网关不支持时可显式关闭
+
+# 可选快模型配置：未显式配置时自动回退主模型，供摘要压缩 / CRAG 改写 / 记忆消解分流
+FAST_LLM_MODEL = os.environ.get("FAST_LLM_MODEL", "").strip() or LLM_MODEL
+FAST_LLM_BASE_URL = os.environ.get("FAST_LLM_BASE_URL", "").strip() or LLM_BASE_URL
+FAST_LLM_API_KEY = (os.environ.get("FAST_LLM_API_KEY") or "").strip() or LLM_API_KEY
+_FAST_LLM_TIMEOUT_RAW = (os.environ.get("FAST_LLM_TIMEOUT") or "").strip()
+FAST_LLM_TIMEOUT_EXPLICIT = bool(_FAST_LLM_TIMEOUT_RAW)  # 是否由环境变量显式覆盖
+FAST_LLM_TIMEOUT = float(_FAST_LLM_TIMEOUT_RAW or "15.0")
+
 MAX_HISTORY_MESSAGES = 20    # 每次发给模型最多保留最近 20 条消息，防止爆 Token
 RECURSION_LIMIT = int(os.environ.get("RECURSION_LIMIT", "24"))  # LangGraph 单轮步数上限，防死循环同时兼容多表 JOIN
 
