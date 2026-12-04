@@ -28,10 +28,12 @@ from config import (
     TABULAR_EXTS,
     UPLOAD_DIR,
 )
+from core.file_manifest import load_manifest, prune_manifest, resolve_file_hash, save_manifest
 from core.tabular.sql_guard import validate_readonly_sql
 
 logger = logging.getLogger("rag_agent")
 
+TABULAR_MANIFEST_FILENAME = "_tabular_manifest.json"
 _SUMMARY_LABELS = {"合计", "总计", "小计", "total", "grand total", "subtotal"}
 
 
@@ -304,6 +306,8 @@ class DuckDBTableStore:
         """增量同步文档目录与上传目录中的所有 .xlsx / .csv 文件到 DuckDB。"""
         with self._lock:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            manifest_path = self.db_path.parent / TABULAR_MANIFEST_FILENAME
+            manifest = load_manifest(manifest_path)
             tabular_files = self._collect_tabular_files()
 
             updated_files = 0
@@ -325,7 +329,7 @@ class DuckDBTableStore:
                 current_sources: set[str] = set()
                 for rel_path, file_path in tabular_files:
                     current_sources.add(rel_path)
-                    file_hash = hashlib.md5(file_path.read_bytes()).hexdigest()
+                    file_hash, _ = resolve_file_hash(manifest, rel_path, file_path)
 
                     if rel_path in existing_by_source and existing_by_source[rel_path]["hash"] == file_hash:
                         skipped_files += 1
@@ -394,6 +398,9 @@ class DuckDBTableStore:
                     conn.execute("DELETE FROM _table_catalog WHERE source_file = ?", [src])
 
                 total_tables = conn.execute("SELECT COUNT(*) FROM _table_catalog").fetchone()[0]
+
+            prune_manifest(manifest, current_sources)
+            save_manifest(manifest_path, manifest)
 
             return {
                 "updated_files": updated_files,

@@ -1,15 +1,19 @@
 """
 【Chroma 文档知识库后端：core/storage/chroma_kb.py】
 完整三阶段检索流水线：
-1. 离线增量同步：多目录扫描 -> MD5 指纹比对跳过未改文件 -> 按章节与滑动窗口切块 -> Chroma 入库
-2. 双路召回：BM25 关键词检索（Top-20） + Chroma 向量检索（Top-20），两路共用同一套 chunk_id
+1. 离线增量同步：多目录扫描 -> mtime_ns + size 快筛（未命中再流式 MD5） -> 按章节与滑动窗口切块 -> Chroma 入库
+2. 双路召回：BM25 关键词检索（Top-20，分词缓存持久化到 gzip JSON） + Chroma 向量检索（Top-20）
 3. 融合与精排：RRF 倒数排名融合（取 Top-12） -> Rerank 精排 -> 来源多样性 + 邻域扩展（输出 Top-4）
 """
 
 import fnmatch
+import gzip
 import hashlib
+import json
 import logging
+import os
 import re
+import tempfile
 from pathlib import Path
 
 import chromadb
@@ -38,6 +42,7 @@ from config import (
     UPLOAD_DIR,
 )
 from core.embedder import embed_docs, embed_query
+from core.file_manifest import load_manifest, prune_manifest, resolve_file_hash, save_manifest
 from core.loaders import load_document
 from core.reranker import rerank_hits
 from core.tabular import get_table_store
@@ -46,6 +51,10 @@ logger = logging.getLogger("rag_agent")
 jieba.setLogLevel(logging.WARNING)
 
 COLLECTION_NAME = "knowledge_chunks"
+SYNC_MANIFEST_FILENAME = "_sync_manifest.json"
+BM25_CACHE_FILENAME = "_bm25_cache.json.gz"
+BM25_CACHE_SCHEMA_VERSION = 1
+BM25_TOKENIZER_ID = "jieba-lcut_for_search-v1"
 
 
 def _slide_split(text: str, size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> list[str]:
@@ -99,6 +108,18 @@ def _matches_exclude(rel_path: str, file_path: Path, patterns: list[str]) -> boo
     return False
 
 
+def _corpus_fingerprint(ids: list[str], docs: list[str], metas: list[dict]) -> str:
+    """对 BM25 语料的 id / 正文 / 元数据做稳定指纹，用于校验磁盘缓存是否仍有效。"""
+    digest = hashlib.md5()
+    for cid, doc, meta in zip(ids, docs, metas):
+        meta_json = json.dumps(meta, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        for part in (cid, doc, meta_json):
+            raw = part.encode("utf-8")
+            digest.update(len(raw).to_bytes(8, "little"))
+            digest.update(raw)
+    return digest.hexdigest()
+
+
 class ChromaDocumentStore:
     """基于 Chroma + 内存 BM25 的默认单机文档知识库实现。"""
 
@@ -130,8 +151,10 @@ class ChromaDocumentStore:
         return self._get_collection().count()
 
     def sync(self) -> dict:
-        """扫描配置的所有文档目录与上传目录并增量同步（按 MD5 指纹跳过未改动文件）。"""
+        """扫描配置的所有文档目录与上传目录并增量同步（mtime+size 快筛，未命中再算 MD5）。"""
         col = self._get_collection()
+        manifest_path = self.chroma_dir / SYNC_MANIFEST_FILENAME
+        manifest = load_manifest(manifest_path)
 
         existing = col.get(include=["metadatas"])
         old_by_source: dict[str, dict] = {}
@@ -178,7 +201,7 @@ class ChromaDocumentStore:
 
                     current_sources.add(rel_path)
 
-                    file_hash = hashlib.md5(doc_file.read_bytes()).hexdigest()
+                    file_hash, _ = resolve_file_hash(manifest, rel_path, doc_file)
                     if rel_path in old_by_source and old_by_source[rel_path]["hash"] == file_hash:
                         skipped_files += 1
                         continue
@@ -246,6 +269,9 @@ class ChromaDocumentStore:
         for src in deleted_sources:
             col.delete(ids=old_by_source[src]["ids"])
 
+        prune_manifest(manifest, current_sources)
+        save_manifest(manifest_path, manifest)
+
         if updated_files > 0 or deleted_sources:
             self._bm25_cache = None
 
@@ -259,17 +285,104 @@ class ChromaDocumentStore:
             "total_tables": total_tables,
         }
 
+    def _bm25_cache_path(self) -> Path:
+        return self.chroma_dir / BM25_CACHE_FILENAME
+
+    def _load_bm25_tokenized(
+        self,
+        fingerprint: str,
+        ids: list[str],
+        docs: list[str],
+        metas: list[dict],
+    ) -> list[list[str]] | None:
+        """读取磁盘 BM25 缓存；schema / 分词器 / 语料指纹 / 内容任一不符都视为失效。"""
+        path = self._bm25_cache_path()
+        try:
+            with gzip.open(path, "rt", encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as exc:
+            logger.warning("bm25_cache_load_failed path=%s err=%s", path, exc)
+            return None
+
+        if not isinstance(raw, dict):
+            return None
+        if raw.get("schema_version") != BM25_CACHE_SCHEMA_VERSION:
+            return None
+        if raw.get("tokenizer_id") != BM25_TOKENIZER_ID:
+            return None
+        if raw.get("corpus_fingerprint") != fingerprint:
+            return None
+        if raw.get("ids") != ids or raw.get("docs") != docs or raw.get("metas") != metas:
+            return None
+
+        tokenized = raw.get("tokenized_corpus")
+        if not isinstance(tokenized, list) or len(tokenized) != len(ids):
+            return None
+        if not all(
+            isinstance(tokens, list) and all(isinstance(t, str) for t in tokens)
+            for tokens in tokenized
+        ):
+            return None
+        return tokenized
+
+    def _save_bm25_cache(
+        self,
+        fingerprint: str,
+        ids: list[str],
+        docs: list[str],
+        metas: list[dict],
+        tokenized: list[list[str]],
+    ) -> None:
+        """以纯 JSON gzip 原子写回 BM25 分词缓存，禁用 pickle 以避免反序列化风险。"""
+        path = self._bm25_cache_path()
+        tmp_path: Path | None = None
+        payload = {
+            "schema_version": BM25_CACHE_SCHEMA_VERSION,
+            "tokenizer_id": BM25_TOKENIZER_ID,
+            "corpus_fingerprint": fingerprint,
+            "ids": ids,
+            "docs": docs,
+            "metas": metas,
+            "tokenized_corpus": tokenized,
+        }
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(path.parent),
+                prefix=f"{path.name}.",
+                suffix=".tmp",
+            )
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=6) as fh:
+                json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"))
+            os.replace(tmp_path, path)
+        except OSError as exc:
+            logger.warning("bm25_cache_save_failed path=%s err=%s", path, exc)
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
     def _get_bm25_index(self) -> dict:
         if self._bm25_cache is not None:
             return self._bm25_cache
 
         col = self._get_collection()
         data = col.get(include=["documents", "metadatas"])
-        ids = data["ids"]
-        docs = data["documents"]
-        metas = data["metadatas"]
+        ids = list(data["ids"])
+        docs = [doc or "" for doc in data["documents"]]
+        metas = [meta or {} for meta in data["metadatas"]]
 
-        tokenized_corpus = [_tokenize(doc) for doc in docs]
+        fingerprint = _corpus_fingerprint(ids, docs, metas)
+        tokenized_corpus = self._load_bm25_tokenized(fingerprint, ids, docs, metas)
+        if tokenized_corpus is None:
+            tokenized_corpus = [_tokenize(doc) for doc in docs]
+            self._save_bm25_cache(fingerprint, ids, docs, metas, tokenized_corpus)
+
         bm25 = BM25Okapi(tokenized_corpus) if tokenized_corpus else None
 
         by_pos = {(m["source"], m["chunk_index"]): doc for m, doc in zip(metas, docs)}
@@ -281,6 +394,8 @@ class ChromaDocumentStore:
             "metas": metas,
             "by_pos": by_pos,
             "idx_by_id": idx_by_id,
+            "corpus_fingerprint": fingerprint,
+            "tokenized_corpus": tokenized_corpus,
         }
         return self._bm25_cache
 

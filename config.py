@@ -56,6 +56,17 @@ def _expand_env_vars(raw: str) -> str:
     return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", lambda m: os.environ.get(m.group(1), ""), raw)
 
 
+def _env_int(name: str, default: int) -> int:
+    """读取整型环境变量；缺失或格式非法时回退默认值。"""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
 def _load_workspace_config() -> tuple[dict, Path, Path | None]:
     explicit = os.environ.get("WORKSPACE_CONFIG", "").strip()
     if explicit:
@@ -162,6 +173,10 @@ QUERY_INSTRUCTION = os.environ.get(
     "EMBED_QUERY_INSTRUCTION",
     "为这个句子生成表示以用于检索相关文章：",
 )
+# API Embedding 受控并发：batch 大小、并发上限、429/5xx 最大重试次数
+EMBED_BATCH_SIZE = max(1, _env_int("EMBED_BATCH_SIZE", 32))
+EMBED_MAX_CONCURRENCY = max(1, _env_int("EMBED_MAX_CONCURRENCY", 4))
+EMBED_MAX_RETRIES = max(0, _env_int("EMBED_MAX_RETRIES", 3))
 
 RERANK_PROVIDER = os.environ.get("RERANK_PROVIDER", "local").strip().lower()
 RERANK_MODEL = os.environ.get("RERANK_MODEL", "BAAI/bge-reranker-base").strip()
