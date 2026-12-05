@@ -158,10 +158,14 @@ class DataQueryManager:
             return self.table_store.query(sql=sql, max_rows=max_rows)
 
         engine, cfg = self._get_engine(src)
+        # 方言映射：sqlglot 需要精确方言才能正确解析（如 MySQL 反引号、Postgres 语法）
+        dialect_map = {"postgresql": "postgres", "mysql": "mysql", "sqlite": "sqlite"}
+        sqlglot_dialect = dialect_map.get(engine.dialect.name)
         cleaned_sql = validate_readonly_sql(
             sql,
             allowed_tables=cfg["allow_tables"] or None,
             denied_tables=cfg["deny_tables"] or None,
+            dialect=sqlglot_dialect,
         )
 
         with engine.connect() as conn:

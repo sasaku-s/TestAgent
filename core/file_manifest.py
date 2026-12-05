@@ -109,6 +109,10 @@ def resolve_file_hash(
     """
     返回 (文件 MD5, 是否命中快筛)。
     命中条件必须是 mtime_ns 与 size 同时一致；否则流式计算 MD5 并刷新清单。
+
+    兼容保留：本函数会立即写入内存清单（_dirty 置位）。
+    同步流水线应改用 inspect_file_hash + commit_file_hash 两阶段接口，
+    避免入库失败后被污染的清单落盘。
     """
     stat_result = stat_result or path.stat()
     mtime_ns = int(stat_result.st_mtime_ns)
@@ -122,6 +126,41 @@ def resolve_file_hash(
     manifest["files"][rel_path] = {"mtime_ns": mtime_ns, "size": size, "hash": digest}
     manifest["_dirty"] = True
     return digest, False
+
+
+def inspect_file_hash(
+    manifest: dict,
+    rel_path: str,
+    path: Path,
+    stat_result: os.stat_result | None = None,
+) -> tuple[str, bool, dict]:
+    """
+    两阶段接口·阶段一（只读探查）：返回 (文件 MD5, 是否命中快筛, 候选条目)。
+    命中快筛返回清单既有条目；未命中流式计算 MD5 并返回候选条目。
+    本函数绝不改写 manifest["files"]，也不置 _dirty。
+    """
+    stat_result = stat_result or path.stat()
+    mtime_ns = int(stat_result.st_mtime_ns)
+    size = int(stat_result.st_size)
+
+    entry = manifest["files"].get(rel_path)
+    if entry is not None and entry["mtime_ns"] == mtime_ns and entry["size"] == size:
+        return entry["hash"], True, entry
+
+    digest = file_md5(path)
+    candidate = {"mtime_ns": mtime_ns, "size": size, "hash": digest}
+    return digest, False, candidate
+
+
+def commit_file_hash(manifest: dict, rel_path: str, entry: dict) -> None:
+    """
+    两阶段接口·阶段二（入库成功后提交清单条目）：
+    - 条目与清单现状完全一致时不做任何改动，保持 _dirty 为 False（稳态零磁盘写）；
+    - 条目有变化（新文件 / 内容更新 / 清单损坏自愈）时写入并置 _dirty。
+    """
+    if manifest["files"].get(rel_path) != entry:
+        manifest["files"][rel_path] = entry
+        manifest["_dirty"] = True
 
 
 def prune_manifest(manifest: dict, keep_paths: set[str]) -> None:

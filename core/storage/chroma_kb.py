@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import tempfile
+import threading
 from pathlib import Path
 
 import chromadb
@@ -42,7 +43,13 @@ from config import (
     UPLOAD_DIR,
 )
 from core.embedder import embed_docs, embed_query
-from core.file_manifest import load_manifest, prune_manifest, resolve_file_hash, save_manifest
+from core.file_manifest import (
+    commit_file_hash,
+    inspect_file_hash,
+    load_manifest,
+    prune_manifest,
+    save_manifest,
+)
 from core.loaders import load_document
 from core.reranker import rerank_hits
 from core.tabular import get_table_store
@@ -127,11 +134,19 @@ class ChromaDocumentStore:
         self.chroma_dir = chroma_dir or CHROMA_DIR
         self._client: chromadb.PersistentClient | None = None
         self._bm25_cache: dict | None = None
+        # 客户端冷启动双重检查锁：防止多线程并发创建多个 PersistentClient
+        self._client_lock = threading.Lock()
+        # sync() 互斥：同一时刻只允许一个同步任务，但不阻塞 search()
+        self._sync_lock = threading.Lock()
+        # BM25 构建防惊群锁 + 不可变快照热切换
+        self._bm25_lock = threading.Lock()
 
     def _get_client(self) -> chromadb.PersistentClient:
         if self._client is None:
-            self.chroma_dir.mkdir(parents=True, exist_ok=True)
-            self._client = chromadb.PersistentClient(path=str(self.chroma_dir))
+            with self._client_lock:
+                if self._client is None:
+                    self.chroma_dir.mkdir(parents=True, exist_ok=True)
+                    self._client = chromadb.PersistentClient(path=str(self.chroma_dir))
         return self._client
 
     def _get_collection(self):
@@ -151,139 +166,182 @@ class ChromaDocumentStore:
         return self._get_collection().count()
 
     def sync(self) -> dict:
-        """扫描配置的所有文档目录与上传目录并增量同步（mtime+size 快筛，未命中再算 MD5）。"""
-        col = self._get_collection()
-        manifest_path = self.chroma_dir / SYNC_MANIFEST_FILENAME
-        manifest = load_manifest(manifest_path)
+        """
+        扫描配置的所有文档目录与上传目录并增量同步（mtime+size 快筛，未命中再算 MD5）。
+        原子时序：解析 -> 切块 -> 先算向量 -> upsert -> 差集删尾块 -> 成功后提交 manifest；
+        任一环节失败则保留旧数据，绝不先删后算。全程持 _sync_lock（不阻塞 search()）。
+        """
+        with self._sync_lock:
+            col = self._get_collection()
+            manifest_path = self.chroma_dir / SYNC_MANIFEST_FILENAME
+            manifest = load_manifest(manifest_path)
 
-        existing = col.get(include=["metadatas"])
-        old_by_source: dict[str, dict] = {}
-        for cid, meta in zip(existing["ids"], existing["metadatas"]):
-            src = meta.get("source", "")
-            entry = old_by_source.setdefault(src, {"hash": meta.get("file_hash"), "ids": []})
-            entry["ids"].append(cid)
+            existing = col.get(include=["metadatas"])
+            old_by_source: dict[str, dict] = {}
+            for cid, meta in zip(existing["ids"], existing["metadatas"]):
+                src = meta.get("source", "")
+                entry = old_by_source.setdefault(src, {"hash": meta.get("file_hash"), "ids": []})
+                entry["ids"].append(cid)
 
-        current_sources: set[str] = set()
-        updated_files = 0
-        skipped_files = 0
-        failed_files = 0
+            current_sources: set[str] = set()
+            updated_files = 0
+            skipped_files = 0
+            failed_files = 0
+            kb_mutated = False
 
-        scan_groups: list[tuple[Path, list[Path], str, bool]] = []
-        multi_roots = len(DOCS_DIRS) > 1
-        for root_dir in DOCS_DIRS:
-            if not root_dir.exists():
-                continue
-            prefix = f"{root_dir.name}/" if multi_roots else ""
-            if INCLUDE_DIRS:
-                candidate_dirs = [root_dir / name for name in INCLUDE_DIRS if (root_dir / name).exists()]
-                scan_dirs = candidate_dirs if candidate_dirs else [root_dir]
-            else:
-                scan_dirs = [root_dir]
-            scan_groups.append((root_dir, scan_dirs, prefix, True))
+            scan_groups: list[tuple[Path, list[Path], str, bool]] = []
+            multi_roots = len(DOCS_DIRS) > 1
+            for root_dir in DOCS_DIRS:
+                if not root_dir.exists():
+                    continue
+                prefix = f"{root_dir.name}/" if multi_roots else ""
+                if INCLUDE_DIRS:
+                    candidate_dirs = [root_dir / name for name in INCLUDE_DIRS if (root_dir / name).exists()]
+                    scan_dirs = candidate_dirs if candidate_dirs else [root_dir]
+                else:
+                    scan_dirs = [root_dir]
+                scan_groups.append((root_dir, scan_dirs, prefix, True))
 
-        if UPLOAD_DIR.exists():
-            scan_groups.append((UPLOAD_DIR, [UPLOAD_DIR], "uploads/", False))
+            if UPLOAD_DIR.exists():
+                scan_groups.append((UPLOAD_DIR, [UPLOAD_DIR], "uploads/", False))
 
-        active_exts = DOC_TEXT_EXTS if TABULAR_ENABLED else SUPPORTED_EXTS
-        for root_dir, folders, prefix, apply_exclude in scan_groups:
-            for folder in folders:
-                for doc_file in sorted(folder.rglob("*")):
-                    if not doc_file.is_file() or doc_file.name.startswith("~$"):
-                        continue
-                    suffix = doc_file.suffix.lower()
-                    if suffix not in active_exts:
-                        continue
+            active_exts = DOC_TEXT_EXTS if TABULAR_ENABLED else SUPPORTED_EXTS
+            for root_dir, folders, prefix, apply_exclude in scan_groups:
+                for folder in folders:
+                    for doc_file in sorted(folder.rglob("*")):
+                        if not doc_file.is_file() or doc_file.name.startswith("~$"):
+                            continue
+                        suffix = doc_file.suffix.lower()
+                        if suffix not in active_exts:
+                            continue
 
-                    rel_inside = doc_file.relative_to(root_dir).as_posix()
-                    rel_path = f"{prefix}{rel_inside}"
-                    if apply_exclude and _matches_exclude(rel_inside, doc_file, EXCLUDE_PATTERNS):
-                        continue
+                        rel_inside = doc_file.relative_to(root_dir).as_posix()
+                        rel_path = f"{prefix}{rel_inside}"
+                        if apply_exclude and _matches_exclude(rel_inside, doc_file, EXCLUDE_PATTERNS):
+                            continue
 
-                    current_sources.add(rel_path)
+                        current_sources.add(rel_path)
 
-                    file_hash, _ = resolve_file_hash(manifest, rel_path, doc_file)
-                    if rel_path in old_by_source and old_by_source[rel_path]["hash"] == file_hash:
-                        skipped_files += 1
-                        continue
+                        file_hash, _, candidate_entry = inspect_file_hash(manifest, rel_path, doc_file)
+                        if rel_path in old_by_source and old_by_source[rel_path]["hash"] == file_hash:
+                            commit_file_hash(manifest, rel_path, candidate_entry)
+                            skipped_files += 1
+                            continue
 
-                    try:
-                        sections = load_document(doc_file)
-                    except Exception as exc:
-                        logger.warning("load_document_failed file=%s err=%s", rel_path, exc)
-                        failed_files += 1
-                        continue
+                        try:
+                            sections = load_document(doc_file)
+                            pieces = split_sections_to_chunks(doc_file.stem, sections)
+                            if pieces:
+                                ids = [f"{rel_path}#c{i}" for i in range(len(pieces))]
+                                docs = [p["text"] for p in pieces]
+                                metas = [
+                                    {
+                                        "source": rel_path,
+                                        "title": doc_file.stem,
+                                        "section": p["section"],
+                                        "chunk_index": i,
+                                        "file_hash": file_hash,
+                                        "doc_type": suffix,
+                                    }
+                                    for i, p in enumerate(pieces)
+                                ]
+                                # 最易失败的网络调用最先执行；失败即跳过，旧块原封不动
+                                embeddings = embed_docs(docs)
+                                col.upsert(ids=ids, documents=docs, embeddings=embeddings, metadatas=metas)
+                                stale_ids = [
+                                    cid
+                                    for cid in old_by_source.get(rel_path, {}).get("ids", [])
+                                    if cid not in set(ids)
+                                ]
+                                if stale_ids:
+                                    col.delete(ids=stale_ids)
+                                commit_file_hash(manifest, rel_path, candidate_entry)
+                                updated_files += 1
+                                kb_mutated = True
+                            else:
+                                # 文档合法解析但无有效切块：先清旧块，再提交指纹
+                                old_ids = old_by_source.get(rel_path, {}).get("ids", [])
+                                if old_ids:
+                                    col.delete(ids=old_ids)
+                                    kb_mutated = True
+                                commit_file_hash(manifest, rel_path, candidate_entry)
+                        except Exception as exc:
+                            logger.warning("sync_doc_update_failed file=%s err=%s", rel_path, exc)
+                            failed_files += 1
+                            continue
 
-                    if rel_path in old_by_source:
-                        col.delete(ids=old_by_source[rel_path]["ids"])
+            tables_updated = 0
+            total_tables = 0
+            if TABULAR_ENABLED:
+                tab_stats = get_table_store().sync()
+                tables_updated = tab_stats["updated_files"]
+                total_tables = tab_stats["total_tables"]
+                if INDEX_TABLE_SCHEMA_TO_KB:
+                    for card in get_table_store().build_schema_cards():
+                        src = f"table://{card['table_name']}"
+                        current_sources.add(src)
+                        if src in old_by_source and old_by_source[src]["hash"] == card["schema_hash"]:
+                            continue
+                        try:
+                            # 先算向量，失败保留旧名片；再 upsert，最后差集清多余旧 ID
+                            embeddings = embed_docs([card["text"]])
+                            new_ids = [f"{src}#c0"]
+                            col.upsert(
+                                ids=new_ids,
+                                documents=[card["text"]],
+                                embeddings=embeddings,
+                                metadatas=[{
+                                    "source": src,
+                                    "title": f"数据表：{card['table_name']}",
+                                    "section": "表结构与字段名片",
+                                    "chunk_index": 0,
+                                    "file_hash": card["schema_hash"],
+                                    "doc_type": ".table_schema",
+                                }],
+                            )
+                            stale_ids = [
+                                cid
+                                for cid in old_by_source.get(src, {}).get("ids", [])
+                                if cid not in set(new_ids)
+                            ]
+                            if stale_ids:
+                                col.delete(ids=stale_ids)
+                            updated_files += 1
+                            kb_mutated = True
+                        except Exception as exc:
+                            logger.warning(
+                                "sync_schema_card_failed table=%s err=%s", card["table_name"], exc
+                            )
+                            failed_files += 1
 
-                    pieces = split_sections_to_chunks(doc_file.stem, sections)
-                    if not pieces:
-                        continue
+            deleted_sources = set(old_by_source.keys()) - current_sources
+            for src in deleted_sources:
+                col.delete(ids=old_by_source[src]["ids"])
+            if deleted_sources:
+                kb_mutated = True
 
-                    ids = [f"{rel_path}#c{i}" for i in range(len(pieces))]
-                    docs = [p["text"] for p in pieces]
-                    metas = [
-                        {
-                            "source": rel_path,
-                            "title": doc_file.stem,
-                            "section": p["section"],
-                            "chunk_index": i,
-                            "file_hash": file_hash,
-                            "doc_type": suffix,
-                        }
-                        for i, p in enumerate(pieces)
-                    ]
-                    col.upsert(ids=ids, documents=docs, embeddings=embed_docs(docs), metadatas=metas)
-                    updated_files += 1
+            prune_manifest(manifest, current_sources)
+            save_manifest(manifest_path, manifest)
 
-        tables_updated = 0
-        total_tables = 0
-        if TABULAR_ENABLED:
-            tab_stats = get_table_store().sync()
-            tables_updated = tab_stats["updated_files"]
-            total_tables = tab_stats["total_tables"]
-            if INDEX_TABLE_SCHEMA_TO_KB:
-                for card in get_table_store().build_schema_cards():
-                    src = f"table://{card['table_name']}"
-                    current_sources.add(src)
-                    if src in old_by_source and old_by_source[src]["hash"] == card["schema_hash"]:
-                        continue
-                    if src in old_by_source:
-                        col.delete(ids=old_by_source[src]["ids"])
-                    col.upsert(
-                        ids=[f"{src}#c0"],
-                        documents=[card["text"]],
-                        embeddings=embed_docs([card["text"]]),
-                        metadatas=[{
-                            "source": src,
-                            "title": f"数据表：{card['table_name']}",
-                            "section": "表结构与字段名片",
-                            "chunk_index": 0,
-                            "file_hash": card["schema_hash"],
-                            "doc_type": ".table_schema",
-                        }],
-                    )
-                    updated_files += 1
+            # 尾部热切换（Warm Swap）：知识库发生变更时，由同步线程预先构建好
+            # 新一代 BM25 索引并原子替换引用，在线检索零毛刺过渡，无冷启动空窗
+            if kb_mutated:
+                try:
+                    with self._bm25_lock:
+                        self._bm25_cache = self._build_bm25_index()
+                except Exception as exc:
+                    logger.warning("bm25_warm_swap_failed err=%s", exc)
+                    self._bm25_cache = None
 
-        deleted_sources = set(old_by_source.keys()) - current_sources
-        for src in deleted_sources:
-            col.delete(ids=old_by_source[src]["ids"])
-
-        prune_manifest(manifest, current_sources)
-        save_manifest(manifest_path, manifest)
-
-        if updated_files > 0 or deleted_sources:
-            self._bm25_cache = None
-
-        return {
-            "updated_files": updated_files,
-            "skipped_files": skipped_files,
-            "deleted_files": len(deleted_sources),
-            "failed_files": failed_files,
-            "total_chunks": col.count(),
-            "tables_updated": tables_updated,
-            "total_tables": total_tables,
-        }
+            return {
+                "updated_files": updated_files,
+                "skipped_files": skipped_files,
+                "deleted_files": len(deleted_sources),
+                "failed_files": failed_files,
+                "total_chunks": col.count(),
+                "tables_updated": tables_updated,
+                "total_tables": total_tables,
+            }
 
     def _bm25_cache_path(self) -> Path:
         return self.chroma_dir / BM25_CACHE_FILENAME
@@ -367,10 +425,8 @@ class ChromaDocumentStore:
                 except OSError:
                     pass
 
-    def _get_bm25_index(self) -> dict:
-        if self._bm25_cache is not None:
-            return self._bm25_cache
-
+    def _build_bm25_index(self) -> dict:
+        """构建全新 BM25 索引字典（从 Chroma 全量拉取 + 分词 + 落盘缓存），返回不可变快照。"""
         col = self._get_collection()
         data = col.get(include=["documents", "metadatas"])
         ids = list(data["ids"])
@@ -387,7 +443,7 @@ class ChromaDocumentStore:
 
         by_pos = {(m["source"], m["chunk_index"]): doc for m, doc in zip(metas, docs)}
         idx_by_id = {cid: m["chunk_index"] for cid, m in zip(ids, metas)}
-        self._bm25_cache = {
+        return {
             "bm25": bm25,
             "ids": ids,
             "docs": docs,
@@ -397,10 +453,22 @@ class ChromaDocumentStore:
             "corpus_fingerprint": fingerprint,
             "tokenized_corpus": tokenized_corpus,
         }
-        return self._bm25_cache
 
-    def _search_keyword(self, query: str, top_k: int) -> list[dict]:
-        index = self._get_bm25_index()
+    def _get_bm25_index(self) -> dict:
+        """取 BM25 索引：优先无锁读局部快照；冷启动加锁双重检查，防并发惊群。"""
+        cache = self._bm25_cache
+        if cache is not None:
+            return cache
+
+        with self._bm25_lock:
+            if self._bm25_cache is not None:
+                return self._bm25_cache
+            new_cache = self._build_bm25_index()
+            self._bm25_cache = new_cache
+            return new_cache
+
+    def _search_keyword(self, query: str, top_k: int, index: dict | None = None) -> list[dict]:
+        index = index if index is not None else self._get_bm25_index()
         if not index["bm25"]:
             return []
 
@@ -475,8 +543,8 @@ class ChromaDocumentStore:
                 break
         return selected
 
-    def _expand_neighbors(self, hits: list[dict], expand_top: int = 2, window: int = 1) -> list[dict]:
-        index = self._get_bm25_index()
+    def _expand_neighbors(self, hits: list[dict], expand_top: int = 2, window: int = 1, index: dict | None = None) -> list[dict]:
+        index = index if index is not None else self._get_bm25_index()
         by_pos = index["by_pos"]
         idx_by_id = index["idx_by_id"]
 
@@ -513,7 +581,9 @@ class ChromaDocumentStore:
         use_rerank: bool = ENABLE_RERANK,
     ) -> list[dict]:
         """执行 BM25 + 向量双路召回 -> RRF 融合 -> Rerank 精排 -> 来源多样性 + 邻域扩展。"""
-        kw_hits = self._search_keyword(query, top_k=HYBRID_RECALL_K)
+        # 单次检索全程锁定同一代 BM25 快照，保证关键词召回与邻域扩展的一致性
+        bm25_index = self._get_bm25_index()
+        kw_hits = self._search_keyword(query, top_k=HYBRID_RECALL_K, index=bm25_index)
         vec_hits = self._search_vector(query, top_k=HYBRID_RECALL_K)
 
         fused: dict[str, dict] = {}
@@ -576,11 +646,11 @@ class ChromaDocumentStore:
                 "hybrid_search query=%r kw=%d vec=%d rrf=%d -> rerank top=%d",
                 query, len(kw_hits), len(vec_hits), len(top_candidates), len(final_hits),
             )
-            return self._expand_neighbors(final_hits, expand_top=2, window=1)
+            return self._expand_neighbors(final_hits, expand_top=2, window=1, index=bm25_index)
 
         if high_confidence:
             logger.info("hybrid_search query=%r high_confidence shortcut (skip rerank)", query)
         diverse_hits = self._diversify_by_source(candidates, top_k=top_k, max_per_source=2)
         for h in diverse_hits:
             h["short_circuited"] = high_confidence
-        return self._expand_neighbors(diverse_hits, expand_top=2, window=1)
+        return self._expand_neighbors(diverse_hits, expand_top=2, window=1, index=bm25_index)

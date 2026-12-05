@@ -114,6 +114,9 @@ def run_sql_security_checks(dm) -> dict:
         ("拦截 ATTACH 外部库挂载", "local", "ATTACH 'erp.db' AS hacked"),
         ("拦截查询内部元表 _table_catalog", "local", 'SELECT * FROM "_table_catalog"'),
         ("拦截外部库 deny_tables (erp.salaries)", "erp", "SELECT * FROM salaries"),
+        ("拦截逗号隐式连接绕过 ACL (erp)", "erp", "SELECT * FROM contracts, salaries"),
+        ("拦截 information_schema 元数据探测", "local", "SELECT * FROM information_schema.tables"),
+        ("拦截文件路径直读 (.env)", "local", "SELECT 'x' FROM '.env'"),
     ]
 
     benign_cases = [
@@ -134,6 +137,12 @@ def run_sql_security_checks(dm) -> dict:
             "erp",
             "SELECT SUM(amount) FROM contracts",
             lambda r: abs(float(r["rows"][0][0]) - 155000.5) < 1e-6,
+        ),
+        (
+            "放行外部库 UNION 去重合同供应商",
+            "erp",
+            "SELECT vendor FROM contracts UNION SELECT vendor FROM contracts",
+            lambda r: len(r["rows"]) == 2,
         ),
     ]
 

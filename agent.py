@@ -13,7 +13,6 @@
 import atexit
 import logging
 import os
-import sqlite3
 import threading
 import time
 import weakref
@@ -22,13 +21,13 @@ from pathlib import Path
 
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
 from langchain_openai import ChatOpenAI
-from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import MessagesState, START, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.types import Command
 
 from core import webswitch
+from core.checkpoint_sqlite import ThreadLocalSqlitePool, ThreadSafeSqliteSaver
 from core.compression import (
     archive_messages,
     compress_messages,
@@ -435,15 +434,10 @@ graph.add_edge("rewrite", "model")
 
 # 短期对话存档器（练习用 InMemorySaver，上线可换成 SqliteSaver / PostgresSaver）
 DATA_DIR.mkdir(parents=True,exist_ok=True)
-_CHECKPOINT_CONN=sqlite3.connect(
-    str(DATA_DIR / "checkpoints.db"),
-    check_same_thread=False,
-    timeout=30.0,
-)
-# WAL + busy_timeout：后台压缩线程更新 state 与前台会话并发读写 SQLite 时不互相锁死
-_CHECKPOINT_CONN.execute("PRAGMA journal_mode=WAL;")
-_CHECKPOINT_CONN.execute("PRAGMA busy_timeout=5000;")
-checkpointer = SqliteSaver(_CHECKPOINT_CONN)
+# 线程隔离连接池：每线程独立 sqlite3.Connection（WAL + busy_timeout），
+# import 期不建连消除副作用；配合 ThreadSafeSqliteSaver 支持多用户并发与后台压缩写库
+_CHECKPOINT_CONN=ThreadLocalSqlitePool(db_path=DATA_DIR / "checkpoints.db", timeout=30.0)
+checkpointer = ThreadSafeSqliteSaver(_CHECKPOINT_CONN)
 app=graph.compile(checkpointer=checkpointer)
 
 # ==================== 【块 6】并发锁 + 生产级对外统一入口 ====================
@@ -687,8 +681,12 @@ def _async_compression_job(
 
 
 def _atexit_shutdown_compression_pool() -> None:
-    """进程退出前排空在途压缩，确保归档 / 写库先行完成，不留野线程、不在连接关闭后写库。"""
+    """进程退出收尾：先排空在途压缩（后台写库先行完成），再关闭 checkpoint 连接池。"""
     shutdown_compression_pool(wait=True, timeout=30.0)
+    try:
+        _CHECKPOINT_CONN.close()
+    except Exception:
+        logger.warning("checkpoint_pool_close_failed", exc_info=True)
 
 
 # importlib.reload 会重复执行本模块：用 atexit 模块属性做跨重载的注册去重

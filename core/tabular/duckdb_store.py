@@ -28,7 +28,13 @@ from config import (
     TABULAR_EXTS,
     UPLOAD_DIR,
 )
-from core.file_manifest import load_manifest, prune_manifest, resolve_file_hash, save_manifest
+from core.file_manifest import (
+    commit_file_hash,
+    inspect_file_hash,
+    load_manifest,
+    prune_manifest,
+    save_manifest,
+)
 from core.tabular.sql_guard import validate_readonly_sql
 
 logger = logging.getLogger("rag_agent")
@@ -329,9 +335,10 @@ class DuckDBTableStore:
                 current_sources: set[str] = set()
                 for rel_path, file_path in tabular_files:
                     current_sources.add(rel_path)
-                    file_hash, _ = resolve_file_hash(manifest, rel_path, file_path)
+                    file_hash, _, candidate_entry = inspect_file_hash(manifest, rel_path, file_path)
 
                     if rel_path in existing_by_source and existing_by_source[rel_path]["hash"] == file_hash:
+                        commit_file_hash(manifest, rel_path, candidate_entry)
                         skipped_files += 1
                         continue
 
@@ -342,53 +349,72 @@ class DuckDBTableStore:
                         failed_files += 1
                         continue
 
-                    # 清理该文件原来的旧表
-                    if rel_path in existing_by_source:
-                        for old_tbl in existing_by_source[rel_path]["tables"]:
-                            conn.execute(f'DROP TABLE IF EXISTS "{old_tbl}"')
-                            used_table_names.discard(old_tbl)
-                        conn.execute("DELETE FROM _table_catalog WHERE source_file = ?", [rel_path])
+                    # 事务包裹单文件入库：任一环节失败整体回滚，且不更新该文件的 manifest 条目
+                    saved_used_names: set[str] | None = None
+                    try:
+                        conn.execute("BEGIN TRANSACTION")
+                        saved_used_names = set(used_table_names)
+                        # 清理该文件原来的旧表
+                        if rel_path in existing_by_source:
+                            for old_tbl in existing_by_source[rel_path]["tables"]:
+                                conn.execute(f'DROP TABLE IF EXISTS "{old_tbl}"')
+                                used_table_names.discard(old_tbl)
+                            conn.execute("DELETE FROM _table_catalog WHERE source_file = ?", [rel_path])
 
-                    for sheet_name, df, meta in parsed_sheets:
-                        base_name = _make_table_name(
-                            file_path.stem, sheet_name, bool(meta.get("single_sheet"))
-                        )
-                        tbl_name = base_name
-                        suffix_idx = 2
-                        while tbl_name in used_table_names:
-                            tbl_name = f"{base_name}_{suffix_idx}"
-                            suffix_idx += 1
-                        used_table_names.add(tbl_name)
+                        for sheet_name, df, meta in parsed_sheets:
+                            base_name = _make_table_name(
+                                file_path.stem, sheet_name, bool(meta.get("single_sheet"))
+                            )
+                            tbl_name = base_name
+                            suffix_idx = 2
+                            while tbl_name in used_table_names:
+                                tbl_name = f"{base_name}_{suffix_idx}"
+                                suffix_idx += 1
+                            used_table_names.add(tbl_name)
 
-                        conn.register("_tmp_ingest_df", df)
-                        conn.execute(f'CREATE OR REPLACE TABLE "{tbl_name}" AS SELECT * FROM _tmp_ingest_df')
-                        conn.unregister("_tmp_ingest_df")
+                            conn.register("_tmp_ingest_df", df)
+                            conn.execute(f'CREATE OR REPLACE TABLE "{tbl_name}" AS SELECT * FROM _tmp_ingest_df')
+                            conn.unregister("_tmp_ingest_df")
 
-                        col_info = conn.execute(f'DESCRIBE "{tbl_name}"').fetchall()
-                        columns_meta = [{"name": c[0], "type": c[1]} for c in col_info]
-                        sample_records = json.loads(
-                            df.head(5).to_json(orient="records", force_ascii=False, date_format="iso")
-                        )
+                            col_info = conn.execute(f'DESCRIBE "{tbl_name}"').fetchall()
+                            columns_meta = [{"name": c[0], "type": c[1]} for c in col_info]
+                            sample_records = json.loads(
+                                df.head(5).to_json(orient="records", force_ascii=False, date_format="iso")
+                            )
 
-                        conn.execute(
-                            """
-                            INSERT INTO _table_catalog (
-                                table_name, source_file, sheet_name, file_hash,
-                                row_count, columns_json, sample_json, title_note, updated_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            [
-                                tbl_name,
-                                rel_path,
-                                sheet_name,
-                                file_hash,
-                                len(df),
-                                json.dumps(columns_meta, ensure_ascii=False),
-                                json.dumps(sample_records, ensure_ascii=False),
-                                str(meta.get("title_note", "")),
-                                int(time.time()),
-                            ],
-                        )
+                            conn.execute(
+                                """
+                                INSERT INTO _table_catalog (
+                                    table_name, source_file, sheet_name, file_hash,
+                                    row_count, columns_json, sample_json, title_note, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                [
+                                    tbl_name,
+                                    rel_path,
+                                    sheet_name,
+                                    file_hash,
+                                    len(df),
+                                    json.dumps(columns_meta, ensure_ascii=False),
+                                    json.dumps(sample_records, ensure_ascii=False),
+                                    str(meta.get("title_note", "")),
+                                    int(time.time()),
+                                ],
+                            )
+                        conn.execute("COMMIT")
+                    except Exception as exc:
+                        try:
+                            conn.execute("ROLLBACK")
+                        except Exception:
+                            pass
+                        # 回滚内存侧的表名避让状态，防止同批次后续文件撞名
+                        if saved_used_names is not None:
+                            used_table_names = saved_used_names
+                        logger.warning("tabular_ingest_failed file=%s err=%s", rel_path, exc)
+                        failed_files += 1
+                        continue
+
+                    commit_file_hash(manifest, rel_path, candidate_entry)
                     updated_files += 1
 
                 deleted_sources = set(existing_by_source.keys()) - current_sources
@@ -496,10 +522,12 @@ class DuckDBTableStore:
         return cards
 
     def query(self, sql: str, max_rows: int = SQL_MAX_ROWS) -> dict:
-        cleaned_sql = validate_readonly_sql(sql)
+        cleaned_sql = validate_readonly_sql(sql, dialect="duckdb")
         with self._lock:
             self._ensure_db_initialized()
             with duckdb.connect(str(self.db_path), read_only=True) as conn:
+                # 引擎级兜底：在此只读连接上断开外部访问（文件/扩展/挂载），连接级设置不影响 sync()
+                conn.execute("SET enable_external_access = false")
                 cursor = conn.execute(cleaned_sql)
                 columns = [desc[0] for desc in (cursor.description or [])]
                 fetched = cursor.fetchmany(max_rows + 1)
