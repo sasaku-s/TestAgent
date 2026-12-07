@@ -147,6 +147,70 @@ class DataQueryManager:
             "title_note": "",
         }
 
+    def describe_tables(self, source: str, table_names: list[str]) -> list[dict]:
+        """
+        批量查看多张表结构：外部库全程复用同一次连接（engine, cfg）、同一个 Inspector
+        与 available 白名单字典、同一个 connection；逐表先过 ACL 校验，禁用表绝不读取
+        任何列/行信息，仅返回 permission 错误标记。local 源则逐表走 describe_table。
+        返回列表元素形如 {"table_name", "info"} 或 {"table_name", "error", "kind"}。
+        """
+        src = (source or "").strip()
+        results: list[dict] = []
+        if not table_names:
+            return results
+
+        if src == "local":
+            for tbl in table_names:
+                try:
+                    results.append({
+                        "table_name": tbl,
+                        "info": self.describe_table(source=src, table_name=tbl),
+                    })
+                except Exception as exc:
+                    kind = "permission" if isinstance(exc, PermissionError) else "error"
+                    results.append({"table_name": tbl, "error": str(exc), "kind": kind})
+            return results
+
+        engine, cfg = self._get_engine(src)
+        insp = inspect(engine)
+        available = {t.lower(): t for t in insp.get_table_names() if self._is_table_allowed(t, cfg)}
+        origin = cfg.get("description") or f"外部数据库 {src}"
+
+        with engine.connect() as conn:
+            for tbl in table_names:
+                actual_name = available.get((tbl or "").strip().lower())
+                if not actual_name:
+                    results.append({
+                        "table_name": tbl,
+                        "error": f"在数据源 `{src}` 中未找到表 `{tbl}`，或该表无权访问。",
+                        "kind": "permission",
+                    })
+                    continue
+                try:
+                    cols = [{"name": c["name"], "type": str(c["type"])} for c in insp.get_columns(actual_name)]
+                    quoted_tbl = f'"{actual_name}"' if engine.dialect.name != "mysql" else f"`{actual_name}`"
+                    row_count = int(conn.execute(text(f"SELECT COUNT(*) FROM {quoted_tbl}")).scalar() or 0)
+                    res = conn.execute(text(f"SELECT * FROM {quoted_tbl} LIMIT 5"))
+                    col_names = list(res.keys())
+                    samples = [dict(zip(col_names, r)) for r in res.fetchall()]
+                    conn.rollback()
+                    results.append({
+                        "table_name": tbl,
+                        "info": {
+                            "source": src,
+                            "table_name": actual_name,
+                            "origin": origin,
+                            "row_count": row_count,
+                            "columns": cols,
+                            "samples": samples,
+                            "title_note": "",
+                        },
+                    })
+                except Exception as exc:
+                    conn.rollback()
+                    results.append({"table_name": tbl, "error": str(exc), "kind": "error"})
+        return results
+
     def query(self, source: str, sql: str, max_rows: int = SQL_MAX_ROWS) -> dict:
         src = (source or "").strip()
         if not src:

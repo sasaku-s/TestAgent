@@ -185,9 +185,39 @@ RERANK_API_KEY = os.environ.get("RERANK_API_KEY", "").strip()
 ENABLE_RERANK = RERANK_PROVIDER != "none"
 
 # ==================== 【块 4】切块、混合检索与记忆阈值 ====================
-CHUNK_SIZE = 400
-CHUNK_OVERLAP = 60
-MIN_CHUNK_CHARS = 20
+# 切块参数开放配置（优先级：环境变量 > .env > workspace.yaml `chunking:` 节 > 默认值），
+# 并做防御性边界钳制，防止误配 overlap >= size 导致切块零步进死循环。
+_CHUNKING_CFG = _WS_CFG.get("chunking") if isinstance(_WS_CFG.get("chunking"), dict) else {}
+
+
+def _resolve_chunk_int(env_name: str, yaml_key: str, default: int) -> int:
+    """按 环境变量 > workspace.yaml > 默认值 的顺序解析整型切块参数。"""
+    raw = os.environ.get(env_name, "").strip()
+    if raw:
+        try:
+            return int(raw)
+        except ValueError:
+            pass
+    raw_yaml = _CHUNKING_CFG.get(yaml_key)
+    if raw_yaml is not None and str(raw_yaml).strip():
+        try:
+            return int(raw_yaml)
+        except (ValueError, TypeError):
+            pass
+    return default
+
+
+_CHUNK_SIZE_RAW = _resolve_chunk_int("CHUNK_SIZE", "chunk_size", 400)
+_CHUNK_OVERLAP_RAW = _resolve_chunk_int("CHUNK_OVERLAP", "chunk_overlap", 60)
+_MIN_CHUNK_CHARS_RAW = _resolve_chunk_int("MIN_CHUNK_CHARS", "min_chunk_chars", 20)
+
+CHUNK_SIZE = max(64, _CHUNK_SIZE_RAW)
+CHUNK_OVERLAP = min(max(0, _CHUNK_OVERLAP_RAW), CHUNK_SIZE // 2)
+MIN_CHUNK_CHARS = min(max(1, _MIN_CHUNK_CHARS_RAW), CHUNK_SIZE)
+
+# 切块方案指纹：写入每个 chunk 元数据。参数变化或切块算法升级时 sync() 自动检测
+# 并重切全部文档；参数未变时二次 sync() 依旧按 file_hash 命中跳过。
+CHUNK_PROFILE = f"r1:{CHUNK_SIZE}:{CHUNK_OVERLAP}:{MIN_CHUNK_CHARS}"
 
 HYBRID_RECALL_K = 20         # BM25 和向量检索各召回前 20 条（必须明显大于最终 TOP_K）
 RRF_K = 60                   # RRF 倒数排名融合平滑常数：score += 1 / (60 + rank)

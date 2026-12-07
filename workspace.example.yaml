@@ -21,6 +21,14 @@ storage:
   backend: "chroma"
   storage_dir: "./data/default"
 
+# 可选切块参数（不写此节时默认回退 400/60/20，与老版本完全兼容）
+# 本地 bge-small-zh 模型上限 512 token，chunk_size 建议不超过 480；
+# 在线 BAAI/bge-m3 上限 8192 token，可放宽至 600 获得更完整的上下文
+# chunking:
+#   chunk_size: 400
+#   chunk_overlap: 60
+#   min_chunk_chars: 20
+
 # 结构化表格引擎配置（自动将文档目录与上传目录中的 .xlsx / .csv 清洗导入 DuckDB）
 tabular:
   enabled: true

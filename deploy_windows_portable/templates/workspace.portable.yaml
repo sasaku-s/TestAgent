@@ -16,6 +16,12 @@ storage:
   backend: "chroma"
   storage_dir: "./data/default"
 
+# 可选切块参数：默认 400/60/20；本地 bge-small-zh 建议 chunk_size ≤480，在线 bge-m3 可用 600
+chunking:
+  chunk_size: 400
+  chunk_overlap: 60
+  min_chunk_chars: 20
+
 tabular:
   enabled: true
   duckdb_path: ""

@@ -360,26 +360,59 @@ def call_model(state: AgentState) -> dict:
 
 
 def route_after_tools(state: AgentState) -> str:
-    """CRAG 裁判：直接读取工具结构化 artifact 元数据，低分或空命中且未重试过则路由去改写重搜。"""
+    """
+    CRAG 裁判：汇总当前工具批次内的所有 ToolMessage 再做路由决策。
+    - 只要批次内任一 search_knowledge_base 高分命中，或 SQL 工具已成功返回
+      非空查询结果，直接回 model，避免并行检索时单条低分误触发 CRAG 空转；
+    - 批次内无任何命中/成功结果且存在低分检索、且未重试过，才路由去改写重搜。
+    """
     if state.get("crag_retries", 0) >= CRAG_MAX_RETRIES:
         return "model"
 
+    batch_tool_messages = []
     for msg in reversed(state["messages"]):
         if getattr(msg, "type", "") != "tool":
             break
-        if getattr(msg, "name", "") == "search_knowledge_base":
+        batch_tool_messages.append(msg)
+
+    kb_good = False
+    kb_bad = False
+    sql_success = False
+    for msg in batch_tool_messages:
+        name = getattr(msg, "name", "")
+        content = msg.content if isinstance(msg.content, str) else ""
+        if name == "search_knowledge_base":
             artifact = getattr(msg, "artifact", None)
             if isinstance(artifact, dict):
                 if artifact.get("short_circuited"):
-                    return "model"
+                    kb_good = True
                 max_rerank = artifact.get("max_rerank_score")
                 if max_rerank is not None:
-                    if max_rerank < CRAG_MIN_SCORE:
-                        return "rewrite"
+                    if max_rerank >= CRAG_MIN_SCORE:
+                        kb_good = True
+                    else:
+                        kb_bad = True
                 elif artifact.get("hit_count", 0) == 0 or (
                     artifact.get("max_rrf_score") is not None and artifact["max_rrf_score"] < 0.015
                 ):
-                    return "rewrite"
+                    kb_bad = True
+        elif name == "query_data_table":
+            # 正向特征：仅当成功返回数据表时才算成功
+            if content.startswith("查询结果（"):
+                sql_success = True
+        elif name == "describe_table":
+            # 正向特征：至少有一张表成功拿到结构（批量时失败表不会输出该标记）
+            if "▶ 数据源：" in content:
+                sql_success = True
+        elif name == "list_data_tables":
+            # 正向特征：至少列出一张可见表（空库/关键词未命中均不算）
+            if content.startswith("- ["):
+                sql_success = True
+
+    if kb_good or sql_success:
+        return "model"
+    if kb_bad:
+        return "rewrite"
     return "model"
 
 

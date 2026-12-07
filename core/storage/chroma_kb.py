@@ -24,6 +24,7 @@ from rank_bm25 import BM25Okapi
 from config import (
     CHROMA_DIR,
     CHUNK_OVERLAP,
+    CHUNK_PROFILE,
     CHUNK_SIZE,
     DOC_TEXT_EXTS,
     DOCS_DIRS,
@@ -64,18 +65,244 @@ BM25_CACHE_SCHEMA_VERSION = 1
 BM25_TOKENIZER_ID = "jieba-lcut_for_search-v1"
 
 
-def _slide_split(text: str, size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> list[str]:
+# 子句级标点（句末标点切分后仍超长时才降级到此层），标点保留在片段尾部
+_CLAUSE_PUNCT_RE = re.compile(r"[，、：,][”』」）)\]]*")
+# 句末标点：中文句号/问号/叹号/分号（可紧跟右引号、右括号），英文仅匹配后接空白或行尾的句号，
+# 避免误切小数点（如 48,388.22）与缩写
+_SENTENCE_END_RE = re.compile(r"[。！？；]+[”』」）)\]]*|\.(?=\s+|$)")
+
+
+def _is_table_line(line: str) -> bool:
+    stripped = line.lstrip()
+    return stripped.startswith("|") and (
+        stripped.endswith("|") or "|" in stripped[1:]
+    )
+
+
+def _split_table_block(table_text: str, size: int) -> list[str]:
+    """
+    Markdown 表格块切分：
+    - 整表不超过 size 时完整保留，绝不拆散；
+    - 超长表格严格按行切分，每个续接子块头部自动携带原表的表头行 + 分隔行
+      （当表头本身不超过 size * 0.4 时），避免分片变成没有列名的孤立数据行。
+    """
+    rows = [r for r in table_text.split("\n") if r.strip()]
+    if len(table_text) <= size:
+        return [table_text]
+
+    # 表头行（+ 分隔行）：第二行只有 | - 空格 时视为 Markdown 分隔行
+    has_sep = (
+        len(rows) >= 2
+        and set(rows[1].replace("|", "").replace(" ", "").replace("-", "")) == set()
+    )
+    header_prefix = ""
+    body_rows = rows
+    if len(rows) >= 2:
+        body_rows = rows[2:] if has_sep else rows[1:]
+        header_prefix = rows[0] + ("\n" + rows[1] if has_sep else "")
+        if len(header_prefix) > int(size * 0.4):
+            header_prefix = ""
+
+    pieces: list[str] = []
+    buf: list[str] = []
+    buf_len = len(header_prefix)
+    for row in body_rows:
+        if buf and buf_len + len(row) + 1 > size:
+            pieces.append((header_prefix + "\n" if header_prefix else "") + "\n".join(buf))
+            buf, buf_len = [], len(header_prefix)
+        buf.append(row)
+        buf_len += len(row) + 1
+        # 单行数据本身超长（header + row > size）时，独立成块并降级走子句/字符切分，保证块长受控
+        if len(header_prefix) + len(row) + 1 > size:
+            pieces.append((header_prefix + "\n" if header_prefix else "") + buf.pop())
+            buf_len = len(header_prefix)
+            tail = pieces.pop()
+            body_part = tail[len(header_prefix) + 1 :] if header_prefix else tail
+            pieces.extend(_atomic_units(body_part + "\n", size))
+    if buf:
+        pieces.append((header_prefix + "\n" if header_prefix else "") + "\n".join(buf))
+    return pieces
+
+
+def _sentences(text: str) -> list[str]:
+    """按句末标点切成完整句子片段（标点保留在片段尾部）。"""
+    parts: list[str] = []
+    last = 0
+    for m in _SENTENCE_END_RE.finditer(text):
+        end = m.end()
+        parts.append(text[last:end])
+        last = end
+    if last < len(text):
+        parts.append(text[last:])
+    return [p for p in parts if p]
+
+
+def _sub_clauses(seg: str) -> list[str]:
+    """按子句标点切分（标点保留在片段尾部）。"""
+    parts: list[str] = []
+    last = 0
+    for m in _CLAUSE_PUNCT_RE.finditer(seg):
+        end = m.end()
+        parts.append(seg[last:end])
+        last = end
+    if last < len(seg):
+        parts.append(seg[last:])
+    return [p for p in parts if p]
+
+
+def _split_paragraphs(text: str) -> list[str]:
+    """按空行（\\n\\n+，仅中文场景常见的一个及以上空行）切分，换行符保留在段落尾部。"""
+    parts = re.split(r"(\n\n+)", text)
+    merged: list[str] = []
+    i = 0
+    while i < len(parts):
+        if i + 1 < len(parts) and re.fullmatch(r"\n\n+", parts[i + 1]):
+            merged.append(parts[i] + parts[i + 1])
+            i += 2
+        else:
+            merged.append(parts[i])
+            i += 1
+    return merged
+
+
+def _atomic_units(text: str, size: int, overlap: int = CHUNK_OVERLAP) -> list[str]:
+    """
+    把正文按自然边界逐级拆成不超过 size 的原子语义单元：
+    段落（\\n\\n）→ 换行（\\n）→ 句末标点（。！？；及英文句号）→ 子句标点（，、：,）→ 字符兜底。
+    每层只在上一层的单元仍然超长时才继续下探，且分隔符保留在前一单元尾部。
+    字符兜底层滑窗步长为 size - overlap，保留字符级重叠。
+    """
+    units: list[str] = []
+
+    def _emit(seg: str, level: int) -> None:
+        if len(seg) <= size:
+            units.append(seg)
+            return
+        if level == 0:
+            for part in _split_paragraphs(seg):
+                _emit(part, 1)
+        elif level == 1:
+            # 按换行切（换行保留在前一行尾部）
+            for part in re.split(r"(?<=\n)", seg):
+                _emit(part, 2)
+        elif level == 2:
+            sents = _sentences(seg)
+            if len(sents) > 1:
+                for part in sents:
+                    _emit(part, 3)
+            else:
+                _emit(seg, 3)
+        elif level == 3:
+            clauses = _sub_clauses(seg)
+            if len(clauses) > 1:
+                for part in clauses:
+                    _emit(part, 4)
+            else:
+                _emit(seg, 4)
+        else:
+            # 字符滑窗硬切兜底：超长且无任何可用标点；步长为 size - overlap，保留字符级重叠
+            step = max(1, size - overlap)
+            for start in range(0, len(seg), step):
+                piece = seg[start : start + size]
+                if piece:
+                    units.append(piece)
+                if start + size >= len(seg):
+                    break
+
+    _emit(text, 0)
+    return [u for u in units if u.strip()]
+
+
+def _greedy_pack(units: list[str], size: int, overlap: int) -> list[str]:
+    """
+    按顺序贪心合并原子单元成块；推入新块时从上一块尾部反向保留总长不超过
+    overlap 的完整原子单元（句/行）作为下一块前缀，避免截出半句话。
+    """
+    pieces: list[str] = []
+    buf: list[str] = []
+    buf_len = 0
+    for unit in units:
+        if buf and buf_len + len(unit) > size:
+            pieces.append("".join(buf))
+            # 自然边界 overlap：从已成块的尾部反向取完整单元（含换行分隔）作前缀
+            prefix_units: list[str] = []
+            prefix_len = 0
+            for u in reversed(buf):
+                if prefix_len + len(u.rstrip("\n")) > overlap:
+                    break
+                prefix_units.insert(0, u)
+                prefix_len += len(u)
+            prefix = "".join(prefix_units) if prefix_units and any(u.strip() for u in prefix_units) else ""
+            if prefix and prefix_len + len(unit) <= size:
+                buf = [prefix, unit]
+                buf_len = prefix_len + len(unit)
+            else:
+                buf = [unit]
+                buf_len = len(unit)
+        else:
+            buf.append(unit)
+            buf_len += len(unit)
+    if buf:
+        pieces.append("".join(buf))
+    return [p.strip() for p in pieces if len(p.strip()) >= MIN_CHUNK_CHARS]
+
+
+def _recursive_split(text: str, size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> list[str]:
+    """
+    自然边界优先的递归切块（段落 → 换行 → 句末标点 → 子句标点 → 字符兜底），
+    Markdown 表格块先识别为独立单元，整表尽量不拆散，超长表按行切并续接表头。
+    """
     if len(text) <= size:
         return [text]
-    pieces = []
-    step = max(1, size - overlap)
-    for start in range(0, len(text), step):
-        piece = text[start : start + size].strip()
-        if len(piece) >= MIN_CHUNK_CHARS:
-            pieces.append(piece)
-        if start + size >= len(text):
-            break
-    return pieces
+
+    # 1) 先把连续的 Markdown 表格行整体划为独立单元
+    segments: list[tuple[bool, str]] = []  # (is_table, text)
+    lines = text.split("\n")
+    buf: list[str] = []
+    in_table = False
+    for line in lines:
+        if _is_table_line(line):
+            if not in_table and buf:
+                segments.append((False, "\n".join(buf)))
+                buf = []
+            in_table = True
+            buf.append(line)
+        else:
+            if in_table:
+                segments.append((True, "\n".join(buf)))
+                buf = []
+                in_table = False
+            buf.append(line)
+    if buf:
+        segments.append((in_table, "\n".join(buf)))
+
+    # 2) 表格块与普通正文块分别切分，收集全部 <= size 的单元；
+    #    相邻单元间补 \n 分隔（尤其正文与表格切换处），避免表头粘连正文尾部
+    units: list[str] = []
+    prev_kind = None
+    for is_table, seg in segments:
+        seg = seg.strip("\n")
+        if not seg:
+            continue
+        if units and prev_kind is not None:
+            # 前一单元不以换行结尾时补一条分隔换行（长度 1，打包时自然带开）
+            units[-1] = units[-1] if units[-1].endswith("\n") else units[-1] + "\n"
+        kind = "table" if is_table else "text"
+        if is_table:
+            pieces = _split_table_block(seg, size)
+            # 多个表格子块之间也补换行，防止下一个子块表头粘连上一个子块尾行
+            pieces = [p + "\n" for p in pieces[:-1]] + [pieces[-1]] if len(pieces) > 1 else pieces
+            units.extend(pieces)
+        else:
+            units.extend(_atomic_units(seg, size, overlap))
+        prev_kind = kind
+    # 3) 贪心装箱 + 自然边界 overlap
+    return _greedy_pack(units, size, overlap)
+
+
+def _slide_split(text: str, size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> list[str]:
+    """向后兼容别名：现内部走自然边界递归切分 `_recursive_split`。"""
+    return _recursive_split(text, size, overlap)
 
 
 def split_sections_to_chunks(title: str, sections: list[dict]) -> list[dict]:
@@ -180,7 +407,9 @@ class ChromaDocumentStore:
             old_by_source: dict[str, dict] = {}
             for cid, meta in zip(existing["ids"], existing["metadatas"]):
                 src = meta.get("source", "")
-                entry = old_by_source.setdefault(src, {"hash": meta.get("file_hash"), "ids": []})
+                entry = old_by_source.setdefault(
+                    src, {"hash": meta.get("file_hash"), "profile": meta.get("chunk_profile"), "ids": []}
+                )
                 entry["ids"].append(cid)
 
             current_sources: set[str] = set()
@@ -223,7 +452,11 @@ class ChromaDocumentStore:
                         current_sources.add(rel_path)
 
                         file_hash, _, candidate_entry = inspect_file_hash(manifest, rel_path, doc_file)
-                        if rel_path in old_by_source and old_by_source[rel_path]["hash"] == file_hash:
+                        if (
+                            rel_path in old_by_source
+                            and old_by_source[rel_path]["hash"] == file_hash
+                            and old_by_source[rel_path].get("profile") == CHUNK_PROFILE
+                        ):
                             commit_file_hash(manifest, rel_path, candidate_entry)
                             skipped_files += 1
                             continue
@@ -242,6 +475,7 @@ class ChromaDocumentStore:
                                         "chunk_index": i,
                                         "file_hash": file_hash,
                                         "doc_type": suffix,
+                                        "chunk_profile": CHUNK_PROFILE,
                                     }
                                     for i, p in enumerate(pieces)
                                 ]
