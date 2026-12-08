@@ -45,6 +45,15 @@
 
 ## 系统架构
 
+<div align="center">
+  <img src="assets/architecture.png" alt="TestAgent 系统架构：交互入口与运行时治理、LangGraph 状态机编排、轨道 A 文档 RAG 与轨道 B 结构化表格 / 业务库" width="100%" />
+  <br />
+  <sub>架构总览：请求经预检与并发控制进入 LangGraph 状态机，工具调用分流到文档 RAG 与只读 SQL 双轨引擎；虚线表示锁外异步压缩提交与 <code>table://</code> 跨轨结构名片发现。</sub>
+</div>
+
+<details>
+<summary>查看文本版架构流程图（Mermaid 源码）</summary>
+
 ```mermaid
 flowchart TB
     subgraph Entry["交互入口与运行时治理"]
@@ -82,6 +91,8 @@ flowchart TB
     TOOLS --> TrackA
     TOOLS --> TrackB
 ```
+
+</details>
 
 ---
 
