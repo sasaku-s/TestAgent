@@ -180,8 +180,11 @@ try {
 
     # 4. 安装 pip 与分层依赖（支持自动主备源回退）
     $PythonExe = Join-Path $RuntimeDir "python.exe"
-    Write-Host "[3/6] 正在向嵌入式运行时安装 pip..."
+    Write-Host "[3/6] 正在向嵌入式运行时安装 pip / setuptools / wheel..."
     Invoke-PipWithFallback -PythonExe $PythonExe -BaseArgs @($GetPipPath, "--no-warn-script-location") -PrimaryIndex $PipIndexUrl
+    # 嵌入式 Python 的 ._pth 会屏蔽 PYTHONPATH，导致 PEP 517 隔离构建源码包（如 jieba）时找不到 setuptools，
+    # 因此提前装入 setuptools/wheel 并使用 --no-build-isolation。
+    Invoke-PipWithFallback -PythonExe $PythonExe -BaseArgs @("-m", "pip", "install", "--no-cache-dir", "--no-warn-script-location", "setuptools", "wheel") -PrimaryIndex $PipIndexUrl
 
     $ReqFile = if ($IncludeLocalModels) {
         Join-Path $ProjectRoot "requirements-local.txt"
@@ -189,7 +192,7 @@ try {
         Join-Path $ProjectRoot "requirements.txt"
     }
     Write-Host "[4/6] 正在安装依赖清单：$(Split-Path -Leaf $ReqFile)..."
-    Invoke-PipWithFallback -PythonExe $PythonExe -BaseArgs @("-m", "pip", "install", "--no-cache-dir", "--no-warn-script-location", "-r", $ReqFile) -PrimaryIndex $PipIndexUrl
+    Invoke-PipWithFallback -PythonExe $PythonExe -BaseArgs @("-m", "pip", "install", "--no-cache-dir", "--no-warn-script-location", "--no-build-isolation", "-r", $ReqFile) -PrimaryIndex $PipIndexUrl
 
     if ($IncludeDbDrivers) {
         Write-Host "[4/6] 正在额外安装外部业务库驱动 (pymysql / psycopg)..."
