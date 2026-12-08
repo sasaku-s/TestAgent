@@ -20,7 +20,7 @@ from pathlib import Path
 
 def _resolve_pkg_root(app_dir: Path) -> Path:
     parent = app_dir.parent
-    if (parent / "workspace.yaml").exists() or (parent / ".env.example").exists():
+    if app_dir.name.lower() == "app" and ((parent / "workspace.yaml").exists() or (parent / ".env.example").exists()):
         return parent
     return app_dir
 
@@ -47,7 +47,9 @@ def main() -> int:
     pkg_root = _resolve_pkg_root(app_dir)
 
     os.environ.setdefault("ENV_FILE", str(pkg_root / ".env"))
-    os.environ.setdefault("WORKSPACE_CONFIG", str(pkg_root / "workspace.yaml"))
+    workspace_yaml = pkg_root / "workspace.yaml"
+    if workspace_yaml.exists():
+        os.environ.setdefault("WORKSPACE_CONFIG", str(workspace_yaml))
     os.environ.setdefault("MODEL_CACHE_DIR", str(pkg_root / "models"))
     os.environ.setdefault("STREAMLIT_BROWSER_GATHER_USAGE_STATS", "false")
 
@@ -69,13 +71,11 @@ def main() -> int:
         return 1
 
     if mode == "cli":
-        cmd = [
-            sys.executable,
-            str(app_dir / "main.py"),
-            "--config",
-            os.environ["WORKSPACE_CONFIG"],
-            *extra_args,
-        ]
+        cmd = [sys.executable, str(app_dir / "main.py")]
+        ws_cfg = os.environ.get("WORKSPACE_CONFIG", "").strip()
+        if ws_cfg:
+            cmd.extend(["--config", ws_cfg])
+        cmd.extend(extra_args)
         return subprocess.call(cmd)
 
     if mode == "web":
