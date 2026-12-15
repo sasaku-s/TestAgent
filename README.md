@@ -10,7 +10,7 @@
 [![LangGraph](https://img.shields.io/badge/Orchestration-LangGraph-1C3C3C?style=flat-square)](https://github.com/langchain-ai/langgraph)
 [![DuckDB](https://img.shields.io/badge/Tabular-DuckDB%20%2B%20SQLAlchemy-FFF000?style=flat-square&logo=duckdb&logoColor=black)](https://duckdb.org/)
 [![Chroma](https://img.shields.io/badge/Vector%20Store-Chroma%20%2B%20BM25-FF6F00?style=flat-square)](https://www.trychroma.com/)
-[![Unit Tests](https://img.shields.io/badge/Unit%20Tests-156%2F156%20Passed-2EA44F?style=flat-square)](#自动化评测与实测基准)
+[![Unit Tests](https://img.shields.io/badge/Unit%20Tests-158%2F158%20Passed-2EA44F?style=flat-square)](#自动化评测与实测基准)
 [![E2E Eval](https://img.shields.io/badge/E2E%20Eval-12%2F12%20(100%25)-2EA44F?style=flat-square)](#自动化评测与实测基准)
 [![BS-Finance](https://img.shields.io/badge/BS--Finance%20Subset-15%2F15%20(100%25)-2EA44F?style=flat-square)](#自动化评测与实测基准)
 
@@ -36,10 +36,21 @@
 ## 界面与双轨运行实录
 
 <div align="center">
+  <img src="assets/webui_demo.gif" alt="TestAgent Streamlit Web 控制台交互实录（双轨 RAG + 只读 SQL 协同与 LangGraph interrupt 人工审批中断）" width="100%" />
+  <br />
+  <sub>交互实录：一镜涵盖双轨协同（并行调用 <code>search_knowledge_base</code> 制度检索与 <code>query_data_table</code> DuckDB 只读 SQL 汇总核算）及 LangGraph <code>interrupt()</code> 高危操作人工审批中断与安全取消续跑。</sub>
+</div>
+
+<details>
+<summary>查看静态功能标注图（webui_demo.png）</summary>
+
+<div align="center">
   <img src="assets/webui_demo.png" alt="TestAgent Streamlit Web 控制台实测界面（带双轨工具调用轨迹与只读 SQL 护栏标注）" width="100%" />
   <br />
   <sub>真实运行截屏：单轮对话并行触发混合检索（<code>search_knowledge_base</code>）与 DuckDB 只读 SQL（<code>list_data_tables</code> / <code>query_data_table</code>），全链路工具轨迹可折叠溯源。</sub>
 </div>
+
+</details>
 
 ---
 
@@ -134,7 +145,7 @@ flowchart TB
 
 | 评测套件 | 脚本 | 核心范围 | 实测结果 |
 | :--- | :--- | :--- | :--- |
-| **全量单元测试** | `unittest discover -s tests` | 切块、SQL AST 护栏、CRAG 路由、FastLLM、异步压缩、并发入库、SQLite 连接池 | **156 / 156 OK**（`16.3s`） |
+| **全量单元测试** | `unittest discover -s tests` | 切块、SQL AST 护栏、CRAG 路由、FastLLM、异步压缩、并发入库、SQLite 连接池 | **158 / 158 OK**（`16.3s`） |
 | **离线确定性评测** | `evals/eval_offline.py` | 脏 Excel 清洗（5 项）、恶意 SQL 攻击（10 项）与合法边界 SQL（4 项）、混合检索与 `table://` 发现 | 清洗 **5/5** · 攻击拦截 **10/10**（0 误杀）· Hit@4 **100%** / MRR **1.0** |
 | **多源端到端评测** | `evals/eval_e2e.py` | 纯文档（`doc`）、结构化（`sql`）、跨源联动（`cross`）、越权与超纲拒答（`security`） | **12 / 12（100%）** · 路由/事实/安全均 `100%` · 均耗时 `18.26s` |
 | **博金杯金融子集** | `evals/eval_bs_subset.py` | 6 SQL + 5 长招股书文档 + 2 超纲 + 2 安全红队（基于公开 `bs_challenge_financial_14b_dataset`） | **15 / 15（100%）** · 均耗时 `31.69s → 28.23s`（**-10.9%**）· SQL 均步数 `7.33 → 4.67`（**-36.4%**）· `judge_calls: 0` |
@@ -258,7 +269,7 @@ python main.py --config ./workspace.yaml
 <summary><b>复现全量单测与自动化评测命令</b></summary>
 
 ```bash
-# 1. 全量 156 项单元测试（纯确定性，无外部 API 依赖）
+# 1. 全量 158 项单元测试（纯确定性，无外部 API 依赖）
 python -m unittest discover -s tests -v
 
 # 2. 离线确定性评测（脏表清洗 + 10 恶意/4 合法 SQL 护栏 + 混合检索）
@@ -315,7 +326,7 @@ TestAgent/
 ├── tools/                          # 领域工具封装（knowledge / sql / memory / export / web）
 ├── assets/                         # README 演示截图与可视化素材
 ├── evals/                          # 隔离评测沙盒（offline / e2e / bs_subset / 切块与性能基准）
-├── tests/                          # 156 项确定性单元测试（8 个测试模块）
+├── tests/                          # 158 项确定性单元测试（8 个测试模块）
 ├── deploy_docker/                  # Dockerfile、Compose 编排与容器工作区模板
 └── deploy_windows_portable/        # Python Embeddable 一键构建脚本与启动模板
 ```
