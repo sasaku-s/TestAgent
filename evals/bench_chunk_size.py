@@ -16,7 +16,7 @@
      Hit@1 / Hit@4 / MRR 按首个命中块排名计。另报告句中硬截断率、>480字占比、总块数、切块与同步耗时。
 
 用法（必须带 --env-file 指定 BGE/Rerank API 配置；在 Worktree 内运行，主仓库零写入）：
-    python evals/bench_chunk_size.py --env-file D:/AntigravityWorkSpace/AgentStudy/TestAgent/.env
+    python evals/bench_chunk_size.py --env-file .env
 
 输出：evals/results/bench_chunk_size_<时间戳>.json
 """

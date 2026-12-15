@@ -15,7 +15,7 @@
 .\build_portable.ps1
 
 # 2. 构建纯离线本地模型版绿色包（含 PyTorch + sentence-transformers，可顺带打包本机模型权重）
-.\build_portable.ps1 -IncludeLocalModels -LocalModelCacheDir "D:\AntigravityWorkSpace\ClaudeWorkSpace\SelfStudy\note_qa\models"
+.\build_portable.ps1 -IncludeLocalModels -LocalModelCacheDir "D:\Path\To\Models"
 
 # 3. 仅生成解压目录，跳过 zip 压缩（方便本地直接双击测试）
 .\build_portable.ps1 -SkipZip

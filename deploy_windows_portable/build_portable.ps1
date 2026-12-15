@@ -89,7 +89,7 @@ if ($Interactive) {
         "2" { $SkipZip = $true }
         "3" {
             $IncludeLocalModels = $true
-            $DefaultModels = "D:\AntigravityWorkSpace\ClaudeWorkSpace\SelfStudy\note_qa\models"
+            $DefaultModels = Join-Path (Split-Path -Parent $PSScriptRoot) "models"
             if (-not $LocalModelCacheDir -and (Test-Path $DefaultModels)) {
                 Write-Host "[提示] 检测到本机模型缓存：$DefaultModels"
                 $LocalModelCacheDir = $DefaultModels
